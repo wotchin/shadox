@@ -108,6 +108,25 @@ Use `materialize` instead of rollback when the agent only needs to compare a his
 shadox fs materialize <checkpoint> ./historical-view --workspace .
 ```
 
+## Agent FS Observability And Control
+
+When the optional FUSE adapter is used, agents can inspect and shape workspace I/O through a sidecar control plane outside the mounted filesystem:
+
+```bash
+shadox fs fuse-metrics <run_id> --workspace .
+shadox fs fuse-control <run_id> --workspace . --op write --max-iops 20
+shadox fs fuse-control <run_id> --workspace . --op write --delay-ms 100
+shadox fs fuse-control <run_id> --workspace . --op write --path-contains snapshots --error enospc
+shadox fs fuse-control <run_id> --workspace . --op fsync --freeze --freeze-timeout-ms 5000
+shadox fs fuse-control <run_id> --workspace . --clear
+```
+
+`fuse-metrics` reports operation counts, read/write bytes, latency totals and maxima, current inflight requests, throttling sleep time, injected delay, freeze wait time, and injected errors.
+
+`fuse-control` can set a scoped profile for one run. The profile can filter by operation and path substring, then apply IOPS limits, read/write byte-per-second limits, fixed latency, common errno injection, or bounded freeze waits. The control file lives under the workspace metadata directory, not inside the FUSE mount, so an agent can clear a freeze even when target code is blocked on filesystem I/O.
+
+Use these controls to test coding tools under slow, failing, or hung workspace I/O. Do not treat them as a general-purpose QoS system or a hardened isolation mechanism.
+
 ## V1 Boundary
 
 V1 journals command-boundary diffs. It can recover to `checkpoint_before`, `checkpoint_after`, or a replay prefix of the path-level journal. The V2 redo foundation can also replay operation-level journals with `op-replay`, including write offsets and content-addressed payload objects.

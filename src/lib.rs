@@ -1,3 +1,4 @@
+pub mod agent_fs;
 pub mod config;
 pub mod diagnostics;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
@@ -9,6 +10,11 @@ pub mod runner;
 pub mod trace;
 pub mod versioned_fs;
 
+pub use agent_fs::{
+    AgentFsControlKnobs, AgentFsControlProfile, AgentFsControlReport, AgentFsMetricBucket,
+    AgentFsMetricsSnapshot, agent_fs_control_status, clear_agent_fs_control_profile,
+    read_agent_fs_control_profile, read_agent_fs_metrics, write_agent_fs_control_profile,
+};
 pub use config::{
     EffectivePolicy, FsSpec, LimitsSpec, ObserveSpec, ProcessSpec, SandboxProfile, SandboxSpec,
     SeccompProfile, SecuritySpec, VersionedWorkspaceSpec,

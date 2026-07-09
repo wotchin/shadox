@@ -249,6 +249,8 @@ fn mcp_stdio_initializes_and_lists_tools() {
             "shadox.fs_checkpoint",
             "shadox.fs_commit",
             "shadox.fs_diff",
+            "shadox.fs_fuse_control",
+            "shadox.fs_fuse_metrics",
             "shadox.fs_gc",
             "shadox.fs_init",
             "shadox.fs_journal",
@@ -1238,6 +1240,147 @@ fn fs_checkpoint_without_source_run_uses_stable_envelope() {
     assert_eq!(value["compact"], Value::Null);
     assert_eq!(value["checkpoint"]["message"], "cli base");
     assert_eq!(value["checkpoint"]["entry_count"], 1);
+}
+
+#[test]
+fn fs_fuse_control_writes_shows_and_clears_profile() {
+    let dir = tempdir().unwrap();
+    let run_id = Uuid::new_v4().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-control",
+            &run_id,
+            "--workspace",
+            dir.path().to_str().unwrap(),
+            "--op",
+            "write",
+            "--path-contains",
+            "src/",
+            "--max-iops",
+            "3",
+            "--delay-ms",
+            "7",
+            "--error",
+            "eio",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["kind"], "shadox.agent_fs_control_status");
+    assert_eq!(value["active"], true);
+    assert_eq!(value["profile"]["run_id"], run_id.as_str());
+    assert_eq!(value["profile"]["op"], "write");
+    assert_eq!(value["profile"]["path_contains"], "src/");
+    assert_eq!(value["profile"]["max_iops"], 3);
+    assert_eq!(value["profile"]["delay_ms"], 7);
+    assert_eq!(value["profile"]["error_errno"], 5);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-control",
+            &run_id,
+            "--workspace",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["active"], true);
+    assert_eq!(value["profile"]["delay_ms"], 7);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-control",
+            &run_id,
+            "--workspace",
+            dir.path().to_str().unwrap(),
+            "--clear",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["active"], false);
+    assert_eq!(value["profile"], Value::Null);
+}
+
+#[test]
+fn fs_fuse_metrics_prints_snapshot() {
+    let dir = tempdir().unwrap();
+    let run_id = Uuid::new_v4().to_string();
+    let metrics_dir = dir.path().join(".shadox/fs/fuse-metrics");
+    std::fs::create_dir_all(&metrics_dir).unwrap();
+    std::fs::write(
+        metrics_dir.join(format!("{run_id}.json")),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "kind": "shadox.agent_fs_metrics",
+            "schema_version": 1,
+            "run_id": run_id.clone(),
+            "started_at_ms": 1,
+            "updated_at_ms": 2,
+            "uptime_ms": 1,
+            "inflight": 0,
+            "total": {
+                "ops": 1,
+                "ok": 1,
+                "errors": 0,
+                "bytes_read": 0,
+                "bytes_written": 5,
+                "latency_total_us": 10,
+                "latency_max_us": 10,
+                "throttle_sleep_ms": 0,
+                "injected_delay_ms": 0,
+                "freeze_wait_ms": 0,
+                "injected_errors": 0
+            },
+            "by_op": {
+                "write": {
+                    "ops": 1,
+                    "ok": 1,
+                    "errors": 0,
+                    "bytes_read": 0,
+                    "bytes_written": 5,
+                    "latency_total_us": 10,
+                    "latency_max_us": 10,
+                    "throttle_sleep_ms": 0,
+                    "injected_delay_ms": 0,
+                    "freeze_wait_ms": 0,
+                    "injected_errors": 0
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-metrics",
+            &run_id,
+            "--workspace",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["kind"], "shadox.agent_fs_metrics");
+    assert_eq!(value["total"]["ops"], 1);
+    assert_eq!(value["by_op"]["write"]["bytes_written"], 5);
 }
 
 #[test]
@@ -2994,6 +3137,69 @@ fn mcp_stdio_replays_and_restores_operation_journal() {
     assert_eq!(events[0]["op"], "write");
     assert_eq!(events[0]["path"], "a.txt");
 
+    close_mcp(child, stdin);
+}
+
+#[test]
+fn mcp_stdio_controls_agent_fs_profile() {
+    let dir = tempdir().unwrap();
+    let run_id = Uuid::new_v4().to_string();
+    let mut child = spawn_mcp();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    initialize_mcp(&mut stdin, &mut reader);
+    call_mcp_tool(
+        &mut stdin,
+        2,
+        "shadox.fs_fuse_control",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy(),
+            "run_id": run_id.clone(),
+            "op": "write",
+            "delay_ms": 9,
+            "error": "enospc"
+        }),
+    );
+    let response = read_json_line(&mut reader);
+    let profile = &response["result"]["structuredContent"]["profile"];
+    assert_eq!(response["result"]["isError"], false);
+    assert_eq!(profile["run_id"], run_id.as_str());
+    assert_eq!(profile["op"], "write");
+    assert_eq!(profile["delay_ms"], 9);
+    assert_eq!(profile["error_errno"], 28);
+
+    call_mcp_tool(
+        &mut stdin,
+        3,
+        "shadox.fs_fuse_control",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy(),
+            "run_id": run_id.clone()
+        }),
+    );
+    let status_response = read_json_line(&mut reader);
+    assert_eq!(
+        status_response["result"]["structuredContent"]["active"],
+        true
+    );
+
+    call_mcp_tool(
+        &mut stdin,
+        4,
+        "shadox.fs_fuse_control",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy(),
+            "run_id": run_id.clone(),
+            "clear": true
+        }),
+    );
+    let clear_response = read_json_line(&mut reader);
+    assert_eq!(
+        clear_response["result"]["structuredContent"]["active"],
+        false
+    );
     close_mcp(child, stdin);
 }
 

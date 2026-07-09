@@ -186,4 +186,6 @@ That keeps checkpoint ownership, run ids, base-checkpoint consistency, object st
 
 An optional Linux FUSE passthrough adapter is available behind the `fuse` Cargo feature. It mounts a backing directory at a mountpoint, forwards basic file operations to the backing directory, and records writes, creates, mkdirs, truncates, deletes, renames, chmods, and fsyncs through `WorkspaceOperationRecorder`.
 
+The FUSE adapter also exposes agent FS observability and control sidecars under `.shadox/fs/fuse-metrics/` and `.shadox/fs/fuse-control/`. `shadox fs fuse-metrics <run_id>` reports operation counts, bytes, latency, inflight requests, and injected fault counters. `shadox fs fuse-control <run_id>` can scope IOPS limits, byte-rate limits, latency, errno injection, and bounded freeze waits by operation and path substring. The control files live outside the mounted filesystem so an agent can clear a bad profile even when target code is blocked on FUSE I/O.
+
 With the FUSE adapter feeding these events, time travel becomes `checkpoint + redo[0..seq]`, and shadox can recover to event boundaries inside a long-running command. The agent-facing API does not need to change; it simply receives more precise filesystem evidence.

@@ -1,8 +1,10 @@
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use shadox::{
-    FsSpec, LimitsSpec, ObserveSpec, ProcessSpec, Runner, SandboxProfile, SandboxSpec,
-    SeccompProfile, WorkspaceStore, metadata::SCHEMA_VERSION,
+    AgentFsControlKnobs, AgentFsControlProfile, FsSpec, LimitsSpec, ObserveSpec, ProcessSpec,
+    Runner, SandboxProfile, SandboxSpec, SeccompProfile, WorkspaceStore, agent_fs_control_status,
+    clear_agent_fs_control_profile, metadata::SCHEMA_VERSION, read_agent_fs_metrics,
+    write_agent_fs_control_profile,
 };
 use std::path::PathBuf;
 
@@ -132,6 +134,8 @@ enum FsCommand {
     OpReplay(FsReplayArgs),
     OpJournal(FsJournalArgs),
     OpRestore(FsRestoreArgs),
+    FuseMetrics(FsJournalArgs),
+    FuseControl(FsFuseControlArgs),
     Mount(FsMountArgs),
 }
 
@@ -221,6 +225,35 @@ struct FsRestoreArgs {
     until_seq: Option<usize>,
     #[arg(long)]
     until_ts: Option<u128>,
+}
+
+#[derive(Debug, Args)]
+struct FsFuseControlArgs {
+    run_id: String,
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long)]
+    clear: bool,
+    #[arg(long)]
+    op: Option<String>,
+    #[arg(long)]
+    path_contains: Option<String>,
+    #[arg(long)]
+    max_iops: Option<u64>,
+    #[arg(long)]
+    read_bytes_per_second: Option<u64>,
+    #[arg(long)]
+    write_bytes_per_second: Option<u64>,
+    #[arg(long)]
+    delay_ms: Option<u64>,
+    #[arg(long)]
+    error: Option<String>,
+    #[arg(long)]
+    error_errno: Option<i32>,
+    #[arg(long)]
+    freeze: bool,
+    #[arg(long)]
+    freeze_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -476,9 +509,64 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
                 store.restore_operation_journal(&args.run_id, args.until_seq, args.until_ts)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        FsCommand::FuseMetrics(args) => {
+            let report = read_agent_fs_metrics(args.workspace, &args.run_id)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        FsCommand::FuseControl(args) => {
+            let report = run_fs_fuse_control_command(args)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         FsCommand::Mount(args) => run_fs_mount_command(args)?,
     }
     Ok(())
+}
+
+fn run_fs_fuse_control_command(
+    args: FsFuseControlArgs,
+) -> anyhow::Result<shadox::AgentFsControlReport> {
+    if args.clear {
+        return clear_agent_fs_control_profile(args.workspace, args.run_id);
+    }
+    let error_errno = parse_agent_fs_errno(args.error.as_deref(), args.error_errno)?;
+    let knobs = AgentFsControlKnobs {
+        op: args.op,
+        path_contains: args.path_contains,
+        max_iops: args.max_iops,
+        read_bytes_per_second: args.read_bytes_per_second,
+        write_bytes_per_second: args.write_bytes_per_second,
+        delay_ms: args.delay_ms,
+        error_errno,
+        freeze: args.freeze,
+        freeze_timeout_ms: args.freeze_timeout_ms,
+    };
+    if !knobs.has_effect() {
+        return agent_fs_control_status(args.workspace, args.run_id);
+    }
+    let profile = AgentFsControlProfile::from_knobs(&args.run_id, knobs)?;
+    write_agent_fs_control_profile(args.workspace, &profile)
+}
+
+fn parse_agent_fs_errno(named: Option<&str>, explicit: Option<i32>) -> anyhow::Result<Option<i32>> {
+    match (named, explicit) {
+        (None, None) => Ok(None),
+        (None, Some(errno)) => Ok(Some(errno)),
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "use either --error or --error-errno, not both"
+        )),
+        (Some(named), None) => Ok(Some(errno_name_to_code(named)?)),
+    }
+}
+
+fn errno_name_to_code(name: &str) -> anyhow::Result<i32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "eio" => Ok(5),
+        "eacces" | "permission" => Ok(13),
+        "enospc" | "no-space" => Ok(28),
+        "etimedout" | "timeout" => Ok(110),
+        "enotconn" | "disconnect" | "disconnected" => Ok(107),
+        other => Err(anyhow::anyhow!("unsupported agent fs error: {other}")),
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "fuse"))]

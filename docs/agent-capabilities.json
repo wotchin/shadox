@@ -115,6 +115,46 @@
       "shadox fs op-restore <run_id> --workspace . --until-ts <ms>"
     ]
   },
+  "agent_fs": {
+    "status": "optional_fuse_feature",
+    "role": "workspace I/O observability and control plane for agent resilience tests",
+    "observability": {
+      "command": "shadox fs fuse-metrics <run_id> --workspace .",
+      "metrics": [
+        "ops",
+        "ok",
+        "errors",
+        "bytes_read",
+        "bytes_written",
+        "latency_total_us",
+        "latency_max_us",
+        "inflight",
+        "throttle_sleep_ms",
+        "injected_delay_ms",
+        "freeze_wait_ms",
+        "injected_errors"
+      ]
+    },
+    "control": {
+      "command": "shadox fs fuse-control <run_id> --workspace . [knobs]",
+      "clear_command": "shadox fs fuse-control <run_id> --workspace . --clear",
+      "scope_filters": [
+        "--op <operation>",
+        "--path-contains <substring>"
+      ],
+      "knobs": [
+        "--max-iops <n>",
+        "--read-bytes-per-second <bytes>",
+        "--write-bytes-per-second <bytes>",
+        "--delay-ms <ms>",
+        "--error <eio|eacces|enospc|etimedout|enotconn>",
+        "--error-errno <errno>",
+        "--freeze",
+        "--freeze-timeout-ms <ms>"
+      ]
+    },
+    "boundary": "Use for controlled agent workspace resilience tests, not as a general-purpose filesystem QoS system or hardened isolation mechanism."
+  },
   "agent_rules": [
     "Use shadox run for commands that can mutate workspace state.",
     "Treat shadox as a recovery and observability control plane; do not describe the built-in native layer as hardened isolation.",

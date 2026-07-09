@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "fuse"))]
 
+use serde_json::Value;
 use shadox::{WorkspaceOperation, WorkspaceStore};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -46,6 +47,43 @@ fn fuse_mount_records_create_write_and_commit_on_unmount() -> anyhow::Result<()>
         .spawn()?;
 
     wait_for_mount(&mut child, &mountpoint, Duration::from_secs(5))?;
+    let control = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-control",
+            &run_id.to_string(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--op",
+            "write",
+            "--path-contains",
+            "blocked",
+            "--error",
+            "enospc",
+        ])
+        .output()?;
+    assert!(
+        control.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let blocked_error = std::fs::write(mountpoint.join("blocked.txt"), "blocked").unwrap_err();
+    assert_eq!(blocked_error.raw_os_error(), Some(libc::ENOSPC));
+    let clear = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-control",
+            &run_id.to_string(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--clear",
+        ])
+        .output()?;
+    assert!(
+        clear.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clear.stderr)
+    );
     std::fs::write(mountpoint.join("created.txt"), "hello from fuse")?;
     std::fs::create_dir(mountpoint.join("dir"))?;
     std::fs::write(mountpoint.join("dir/nested.txt"), "nested")?;
@@ -75,6 +113,24 @@ fn fuse_mount_records_create_write_and_commit_on_unmount() -> anyhow::Result<()>
         &event.op,
         WorkspaceOperation::CreateFile { path, .. } if path == "created.txt"
     )));
+    let metrics_output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "fuse-metrics",
+            &run_id.to_string(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+        ])
+        .output()?;
+    assert!(
+        metrics_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&metrics_output.stderr)
+    );
+    let metrics: Value = serde_json::from_slice(&metrics_output.stdout)?;
+    assert!(metrics["total"]["ops"].as_u64().unwrap() > 0);
+    assert!(metrics["total"]["injected_errors"].as_u64().unwrap() >= 1);
+    assert!(metrics["by_op"]["write"]["errors"].as_u64().unwrap() >= 1);
 
     Ok(())
 }

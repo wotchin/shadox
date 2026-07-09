@@ -1,5 +1,9 @@
 #![cfg(all(target_os = "linux", feature = "fuse"))]
 
+use crate::agent_fs::{
+    AgentFsControlProfile, AgentFsMetricBucket, AgentFsMetricsSnapshot,
+    read_agent_fs_control_profile, write_agent_fs_metrics,
+};
 use crate::versioned_fs::WorkspaceOperationRecorder;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
@@ -15,7 +19,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const ROOT_INO: INodeNo = INodeNo(1);
@@ -49,6 +54,8 @@ struct RecordingFuse {
     commit_on_unmount: bool,
     inodes: Mutex<InodeTable>,
     next_ino: AtomicU64,
+    control: FuseControlRuntime,
+    metrics: Arc<FuseMetricsState>,
 }
 
 impl RecordingFuse {
@@ -56,6 +63,9 @@ impl RecordingFuse {
         let backing = fs::canonicalize(&spec.backing)?;
         fs::create_dir_all(&spec.mountpoint)?;
         let (recorder, _) = WorkspaceOperationRecorder::begin(&spec.workspace, spec.run_id)?;
+        let run_id = spec.run_id.to_string();
+        let metrics = Arc::new(FuseMetricsState::new(&spec.workspace, &run_id));
+        metrics.flush();
         let mut inodes = InodeTable::default();
         inodes.by_ino.insert(ROOT_INO, PathBuf::new());
         inodes.by_path.insert(PathBuf::new(), ROOT_INO);
@@ -65,6 +75,8 @@ impl RecordingFuse {
             commit_on_unmount: spec.commit_on_unmount,
             inodes: Mutex::new(inodes),
             next_ino: AtomicU64::new(2),
+            control: FuseControlRuntime::new(spec.workspace.clone(), run_id),
+            metrics,
         })
     }
 
@@ -128,6 +140,276 @@ impl RecordingFuse {
         };
         op(recorder)
     }
+
+    fn run_operation<T, F>(
+        &self,
+        op: &'static str,
+        relative: Option<&Path>,
+        read_bytes: u64,
+        write_bytes: u64,
+        action: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce() -> anyhow::Result<T>,
+    {
+        let relative = relative.map(relative_to_string);
+        let started = self.metrics.begin();
+        let control = self
+            .control
+            .apply(op, relative.as_deref(), read_bytes, write_bytes);
+        let result = if let Some(errno) = control.error_errno {
+            Err(std::io::Error::from_raw_os_error(errno).into())
+        } else {
+            action()
+        };
+        self.metrics.finish(
+            op,
+            started,
+            FuseMetricFinish {
+                ok: result.is_ok(),
+                read_bytes,
+                write_bytes,
+                throttle_sleep_ms: control.throttle_sleep_ms,
+                injected_delay_ms: control.injected_delay_ms,
+                freeze_wait_ms: control.freeze_wait_ms,
+                injected_error: control.injected_error,
+            },
+        );
+        result
+    }
+}
+
+#[derive(Debug, Default)]
+struct FuseControlOutcome {
+    throttle_sleep_ms: u128,
+    injected_delay_ms: u128,
+    freeze_wait_ms: u128,
+    injected_error: bool,
+    error_errno: Option<i32>,
+}
+
+struct FuseControlRuntime {
+    workspace: PathBuf,
+    run_id: String,
+    last_iop: Mutex<Option<Instant>>,
+}
+
+impl FuseControlRuntime {
+    fn new(workspace: PathBuf, run_id: String) -> Self {
+        Self {
+            workspace,
+            run_id,
+            last_iop: Mutex::new(None),
+        }
+    }
+
+    fn apply(
+        &self,
+        op: &str,
+        path: Option<&str>,
+        read_bytes: u64,
+        write_bytes: u64,
+    ) -> FuseControlOutcome {
+        let Some(profile) = self.current_profile() else {
+            return FuseControlOutcome::default();
+        };
+        if !profile.matches(op, path) {
+            return FuseControlOutcome::default();
+        }
+
+        let mut outcome = FuseControlOutcome::default();
+        if let Some(max_iops) = profile.max_iops {
+            let slept = self.throttle_iops(max_iops);
+            outcome.throttle_sleep_ms += slept.as_millis();
+        }
+        if let Some(bytes_per_second) = profile.read_bytes_per_second {
+            let slept = sleep_for_byte_rate(read_bytes, bytes_per_second);
+            outcome.throttle_sleep_ms += slept.as_millis();
+        }
+        if let Some(bytes_per_second) = profile.write_bytes_per_second {
+            let slept = sleep_for_byte_rate(write_bytes, bytes_per_second);
+            outcome.throttle_sleep_ms += slept.as_millis();
+        }
+        if let Some(delay_ms) = profile.delay_ms {
+            thread::sleep(Duration::from_millis(delay_ms));
+            outcome.injected_delay_ms += u128::from(delay_ms);
+        }
+        if profile.freeze {
+            outcome.freeze_wait_ms += self.wait_for_unfreeze(op, path, &profile);
+        }
+        if let Some(errno) = profile.error_errno {
+            outcome.injected_error = true;
+            outcome.error_errno = Some(errno);
+        }
+        outcome
+    }
+
+    fn current_profile(&self) -> Option<AgentFsControlProfile> {
+        read_agent_fs_control_profile(&self.workspace, &self.run_id)
+            .ok()
+            .flatten()
+    }
+
+    fn throttle_iops(&self, max_iops: u64) -> Duration {
+        let interval = Duration::from_nanos((1_000_000_000u64 / max_iops).max(1));
+        let mut last_iop = self.last_iop.lock().expect("control runtime poisoned");
+        let now = Instant::now();
+        let sleep_for = last_iop
+            .and_then(|last| last.checked_add(interval))
+            .and_then(|next| next.checked_duration_since(now))
+            .unwrap_or_default();
+        if !sleep_for.is_zero() {
+            thread::sleep(sleep_for);
+        }
+        *last_iop = Some(Instant::now());
+        sleep_for
+    }
+
+    fn wait_for_unfreeze(
+        &self,
+        op: &str,
+        path: Option<&str>,
+        initial_profile: &AgentFsControlProfile,
+    ) -> u128 {
+        let timeout = Duration::from_millis(initial_profile.freeze_timeout_ms.unwrap_or(30_000));
+        let started = Instant::now();
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return elapsed.as_millis();
+            }
+            let Some(profile) = self.current_profile() else {
+                return elapsed.as_millis();
+            };
+            if !profile.freeze || !profile.matches(op, path) {
+                return elapsed.as_millis();
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+}
+
+fn sleep_for_byte_rate(bytes: u64, bytes_per_second: u64) -> Duration {
+    if bytes == 0 {
+        return Duration::ZERO;
+    }
+    let micros = (u128::from(bytes) * 1_000_000).div_ceil(u128::from(bytes_per_second));
+    let duration = Duration::from_micros(micros.min(u128::from(u64::MAX)) as u64);
+    thread::sleep(duration);
+    duration
+}
+
+struct FuseMetricsState {
+    workspace: PathBuf,
+    run_id: String,
+    started_at_ms: u128,
+    started: Instant,
+    inner: Mutex<FuseMetricsInner>,
+}
+
+#[derive(Debug, Default)]
+struct FuseMetricsInner {
+    inflight: u64,
+    total: AgentFsMetricBucket,
+    by_op: BTreeMap<String, AgentFsMetricBucket>,
+}
+
+#[derive(Debug)]
+struct FuseMetricStart {
+    started: Instant,
+}
+
+#[derive(Debug)]
+struct FuseMetricFinish {
+    ok: bool,
+    read_bytes: u64,
+    write_bytes: u64,
+    throttle_sleep_ms: u128,
+    injected_delay_ms: u128,
+    freeze_wait_ms: u128,
+    injected_error: bool,
+}
+
+impl FuseMetricsState {
+    fn new(workspace: &Path, run_id: &str) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            run_id: run_id.to_string(),
+            started_at_ms: unix_now_ms(),
+            started: Instant::now(),
+            inner: Mutex::new(FuseMetricsInner::default()),
+        }
+    }
+
+    fn begin(&self) -> FuseMetricStart {
+        let mut inner = self.inner.lock().expect("metrics state poisoned");
+        inner.inflight += 1;
+        FuseMetricStart {
+            started: Instant::now(),
+        }
+    }
+
+    fn finish(&self, op: &str, started: FuseMetricStart, finish: FuseMetricFinish) {
+        let latency_us = started.started.elapsed().as_micros();
+        {
+            let mut inner = self.inner.lock().expect("metrics state poisoned");
+            inner.inflight = inner.inflight.saturating_sub(1);
+            update_metric_bucket(&mut inner.total, latency_us, &finish);
+            let bucket = inner.by_op.entry(op.to_string()).or_default();
+            update_metric_bucket(bucket, latency_us, &finish);
+        }
+        self.flush();
+    }
+
+    fn snapshot(&self) -> AgentFsMetricsSnapshot {
+        let inner = self.inner.lock().expect("metrics state poisoned");
+        AgentFsMetricsSnapshot {
+            kind: "shadox.agent_fs_metrics".to_string(),
+            schema_version: 1,
+            run_id: self.run_id.clone(),
+            started_at_ms: self.started_at_ms,
+            updated_at_ms: unix_now_ms(),
+            uptime_ms: self.started.elapsed().as_millis(),
+            inflight: inner.inflight,
+            total: inner.total.clone(),
+            by_op: inner.by_op.clone(),
+        }
+    }
+
+    fn flush(&self) {
+        let _ = write_agent_fs_metrics(&self.workspace, &self.snapshot());
+    }
+}
+
+fn update_metric_bucket(
+    bucket: &mut AgentFsMetricBucket,
+    latency_us: u128,
+    finish: &FuseMetricFinish,
+) {
+    bucket.ops += 1;
+    if finish.ok {
+        bucket.ok += 1;
+    } else {
+        bucket.errors += 1;
+    }
+    bucket.bytes_read += finish.read_bytes;
+    bucket.bytes_written += finish.write_bytes;
+    bucket.latency_total_us += latency_us;
+    bucket.latency_max_us = bucket.latency_max_us.max(latency_us);
+    bucket.throttle_sleep_ms += finish.throttle_sleep_ms;
+    bucket.injected_delay_ms += finish.injected_delay_ms;
+    bucket.freeze_wait_ms += finish.freeze_wait_ms;
+    if finish.injected_error {
+        bucket.injected_errors += 1;
+    }
+}
+
+fn unix_now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
 }
 
 impl Filesystem for RecordingFuse {
@@ -138,30 +420,38 @@ impl Filesystem for RecordingFuse {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        match self.child_path(parent, name).and_then(|(path, relative)| {
-            let attr = file_attr(self.remember_path(relative), &path)?;
-            Ok(attr)
-        }) {
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("lookup", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name).and_then(|(path, relative)| {
+                let attr = file_attr(self.remember_path(relative), &path)?;
+                Ok(attr)
+            })
+        });
+        match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(error) => reply.error(errno_for_error(&error)),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self
-            .path_for_ino(ino)
-            .and_then(|path| file_attr(ino, &path))
-        {
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("getattr", relative.as_deref(), 0, 0, || {
+            self.path_for_ino(ino)
+                .and_then(|path| file_attr(ino, &path))
+        });
+        match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(error) => reply.error(errno_for_error(&error)),
         }
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self
-            .path_for_ino(ino)
-            .and_then(|path| metadata_without_symlink(&path))
-        {
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("open", relative.as_deref(), 0, 0, || {
+            self.path_for_ino(ino)
+                .and_then(|path| metadata_without_symlink(&path))
+        });
+        match result {
             Ok(metadata) if metadata.is_file() => {
                 reply.opened(FileHandle(ino.0), FopenFlags::empty())
             }
@@ -181,13 +471,16 @@ impl Filesystem for RecordingFuse {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
-        let result = self.path_for_ino(ino).and_then(|path| {
-            let mut file = open_regular_file_for_read(&path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let mut buf = vec![0; size as usize];
-            let read = file.read(&mut buf)?;
-            buf.truncate(read);
-            Ok(buf)
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("read", relative.as_deref(), u64::from(size), 0, || {
+            self.path_for_ino(ino).and_then(|path| {
+                let mut file = open_regular_file_for_read(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0; size as usize];
+                let read = file.read(&mut buf)?;
+                buf.truncate(read);
+                Ok(buf)
+            })
         });
         match result {
             Ok(data) => reply.data(&data),
@@ -207,16 +500,19 @@ impl Filesystem for RecordingFuse {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyWrite,
     ) {
-        let result = self.path_for_ino(ino).and_then(|path| {
-            let relative = self.relative_for_ino(ino)?;
-            let mut file = open_regular_file_for_write(&path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.write_all(data)?;
-            self.record(|recorder| {
-                recorder.record_write(relative_to_string(&relative), offset, data)?;
-                Ok(())
-            })?;
-            Ok(data.len() as u32)
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("write", relative.as_deref(), 0, data.len() as u64, || {
+            self.path_for_ino(ino).and_then(|path| {
+                let relative = self.relative_for_ino(ino)?;
+                let mut file = open_regular_file_for_write(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.write_all(data)?;
+                self.record(|recorder| {
+                    recorder.record_write(relative_to_string(&relative), offset, data)?;
+                    Ok(())
+                })?;
+                Ok(data.len() as u32)
+            })
         });
         match result {
             Ok(written) => reply.written(written),
@@ -234,16 +530,19 @@ impl Filesystem for RecordingFuse {
         _flags: i32,
         reply: ReplyCreate,
     ) {
-        let result = self.child_path(parent, name).and_then(|(path, relative)| {
-            create_new_regular_file_no_follow(&path, mode, umask)?;
-            let mode = creation_mode(mode, umask);
-            self.record(|recorder| {
-                recorder.record_create_file_with_mode(relative_to_string(&relative), mode)?;
-                Ok(())
-            })?;
-            let ino = self.remember_path(relative);
-            let attr = file_attr(ino, &path)?;
-            Ok((ino, attr))
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("create", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name).and_then(|(path, relative)| {
+                create_new_regular_file_no_follow(&path, mode, umask)?;
+                let mode = creation_mode(mode, umask);
+                self.record(|recorder| {
+                    recorder.record_create_file_with_mode(relative_to_string(&relative), mode)?;
+                    Ok(())
+                })?;
+                let ino = self.remember_path(relative);
+                let attr = file_attr(ino, &path)?;
+                Ok((ino, attr))
+            })
         });
         match result {
             Ok((ino, attr)) => reply.created(
@@ -266,15 +565,18 @@ impl Filesystem for RecordingFuse {
         umask: u32,
         reply: ReplyEntry,
     ) {
-        let result = self.child_path(parent, name).and_then(|(path, relative)| {
-            create_directory_no_follow(&path, mode, umask)?;
-            let mode = creation_mode(mode, umask);
-            self.record(|recorder| {
-                recorder.record_create_dir_with_mode(relative_to_string(&relative), mode)?;
-                Ok(())
-            })?;
-            let attr = file_attr(self.remember_path(relative), &path)?;
-            Ok(attr)
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("mkdir", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name).and_then(|(path, relative)| {
+                create_directory_no_follow(&path, mode, umask)?;
+                let mode = creation_mode(mode, umask);
+                self.record(|recorder| {
+                    recorder.record_create_dir_with_mode(relative_to_string(&relative), mode)?;
+                    Ok(())
+                })?;
+                let attr = file_attr(self.remember_path(relative), &path)?;
+                Ok(attr)
+            })
         });
         match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -283,24 +585,30 @@ impl Filesystem for RecordingFuse {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let result = self.child_path(parent, name).and_then(|(path, relative)| {
-            remove_regular_file_no_follow(&path)?;
-            self.forget_path(&relative);
-            self.record(|recorder| {
-                recorder.record_delete_path(relative_to_string(&relative))?;
-                Ok(())
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("unlink", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name).and_then(|(path, relative)| {
+                remove_regular_file_no_follow(&path)?;
+                self.forget_path(&relative);
+                self.record(|recorder| {
+                    recorder.record_delete_path(relative_to_string(&relative))?;
+                    Ok(())
+                })
             })
         });
         reply_from_unit(result, reply);
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let result = self.child_path(parent, name).and_then(|(path, relative)| {
-            remove_empty_directory_no_follow(&path)?;
-            self.forget_path(&relative);
-            self.record(|recorder| {
-                recorder.record_delete_path(relative_to_string(&relative))?;
-                Ok(())
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("rmdir", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name).and_then(|(path, relative)| {
+                remove_empty_directory_no_follow(&path)?;
+                self.forget_path(&relative);
+                self.record(|recorder| {
+                    recorder.record_delete_path(relative_to_string(&relative))?;
+                    Ok(())
+                })
             })
         });
         reply_from_unit(result, reply);
@@ -316,20 +624,22 @@ impl Filesystem for RecordingFuse {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let result = self
-            .child_path(parent, name)
-            .and_then(|(source, source_relative)| {
-                let (target, target_relative) = self.child_path(newparent, newname)?;
-                rename_path_no_follow(&source, &target, flags)?;
-                self.move_path(&source_relative, target_relative.clone());
-                self.record(|recorder| {
-                    recorder.record_rename_path(
-                        relative_to_string(&source_relative),
-                        relative_to_string(&target_relative),
-                    )?;
-                    Ok(())
+        let relative = self.child_relative(parent, name).ok();
+        let result = self.run_operation("rename", relative.as_deref(), 0, 0, || {
+            self.child_path(parent, name)
+                .and_then(|(source, source_relative)| {
+                    let (target, target_relative) = self.child_path(newparent, newname)?;
+                    rename_path_no_follow(&source, &target, flags)?;
+                    self.move_path(&source_relative, target_relative.clone());
+                    self.record(|recorder| {
+                        recorder.record_rename_path(
+                            relative_to_string(&source_relative),
+                            relative_to_string(&target_relative),
+                        )?;
+                        Ok(())
+                    })
                 })
-            });
+        });
         reply_from_unit(result, reply);
     }
 
@@ -341,7 +651,8 @@ impl Filesystem for RecordingFuse {
         _target: &Path,
         reply: ReplyEntry,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("symlink", None, 0, 0, unsupported_posix_error);
+        reply_from_entry_error(result, reply);
     }
 
     fn link(
@@ -352,7 +663,8 @@ impl Filesystem for RecordingFuse {
         _newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("link", None, 0, 0, unsupported_posix_error);
+        reply_from_entry_error(result, reply);
     }
 
     fn setxattr(
@@ -365,7 +677,8 @@ impl Filesystem for RecordingFuse {
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("setxattr", None, 0, 0, unsupported_posix_error);
+        reply_from_unit(result, reply);
     }
 
     fn getxattr(
@@ -376,15 +689,18 @@ impl Filesystem for RecordingFuse {
         _size: u32,
         reply: ReplyXattr,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("getxattr", None, 0, 0, unsupported_posix_error);
+        reply_from_xattr_error(result, reply);
     }
 
     fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("listxattr", None, 0, 0, unsupported_posix_error);
+        reply_from_xattr_error(result, reply);
     }
 
     fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("removexattr", None, 0, 0, unsupported_posix_error);
+        reply_from_unit(result, reply);
     }
 
     fn getlk(
@@ -399,7 +715,8 @@ impl Filesystem for RecordingFuse {
         _pid: u32,
         reply: ReplyLock,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("getlk", None, 0, 0, unsupported_posix_error);
+        reply_from_lock_error(result, reply);
     }
 
     fn setlk(
@@ -415,7 +732,8 @@ impl Filesystem for RecordingFuse {
         _sleep: bool,
         reply: ReplyEmpty,
     ) {
-        reply.error(unsupported_posix_errno());
+        let result = self.run_operation("setlk", None, 0, 0, unsupported_posix_error);
+        reply_from_unit(result, reply);
     }
 
     fn setattr(
@@ -436,27 +754,30 @@ impl Filesystem for RecordingFuse {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let result = self.path_for_ino(ino).and_then(|path| {
-            let relative = self.relative_for_ino(ino)?;
-            if let Some(size) = size {
-                open_regular_file_for_write(&path)?.set_len(size)?;
-                self.record(|recorder| {
-                    recorder.record_truncate(relative_to_string(&relative), size)?;
-                    Ok(())
-                })?;
-            }
-            if let Some(mode) = mode {
-                let mode = chmod_mode(mode);
-                let metadata = metadata_without_symlink(&path)?;
-                let mut permissions = metadata.permissions();
-                permissions.set_mode(mode);
-                fs::set_permissions(&path, permissions)?;
-                self.record(|recorder| {
-                    recorder.record_chmod(relative_to_string(&relative), mode)?;
-                    Ok(())
-                })?;
-            }
-            file_attr(ino, &path)
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("setattr", relative.as_deref(), 0, 0, || {
+            self.path_for_ino(ino).and_then(|path| {
+                let relative = self.relative_for_ino(ino)?;
+                if let Some(size) = size {
+                    open_regular_file_for_write(&path)?.set_len(size)?;
+                    self.record(|recorder| {
+                        recorder.record_truncate(relative_to_string(&relative), size)?;
+                        Ok(())
+                    })?;
+                }
+                if let Some(mode) = mode {
+                    let mode = chmod_mode(mode);
+                    let metadata = metadata_without_symlink(&path)?;
+                    let mut permissions = metadata.permissions();
+                    permissions.set_mode(mode);
+                    fs::set_permissions(&path, permissions)?;
+                    self.record(|recorder| {
+                        recorder.record_chmod(relative_to_string(&relative), mode)?;
+                        Ok(())
+                    })?;
+                }
+                file_attr(ino, &path)
+            })
         });
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
@@ -472,12 +793,15 @@ impl Filesystem for RecordingFuse {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let result = self.path_for_ino(ino).and_then(|path| {
-            sync_regular_file_no_follow(&path)?;
-            let relative = self.relative_for_ino(ino)?;
-            self.record(|recorder| {
-                recorder.record_fsync(relative_to_string(&relative))?;
-                Ok(())
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("fsync", relative.as_deref(), 0, 0, || {
+            self.path_for_ino(ino).and_then(|path| {
+                sync_regular_file_no_follow(&path)?;
+                let relative = self.relative_for_ino(ino)?;
+                self.record(|recorder| {
+                    recorder.record_fsync(relative_to_string(&relative))?;
+                    Ok(())
+                })
             })
         });
         reply_from_unit(result, reply);
@@ -491,28 +815,31 @@ impl Filesystem for RecordingFuse {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let result = self.path_for_ino(ino).and_then(|path| {
-            ensure_directory_without_symlink(&path)?;
-            let relative = self.relative_for_ino(ino)?;
-            let mut entries = Vec::new();
-            entries.push((ino, FileType::Directory, ".".into()));
-            if ino != ROOT_INO {
-                let parent_ino = self.parent_ino_for(&relative);
-                entries.push((parent_ino, FileType::Directory, "..".into()));
-            }
-            for entry in fs::read_dir(path)? {
-                let entry = entry?;
-                let metadata = fs::symlink_metadata(entry.path())?;
-                if metadata.file_type().is_symlink() {
-                    continue;
+        let relative = self.relative_for_ino(ino).ok();
+        let result = self.run_operation("readdir", relative.as_deref(), 0, 0, || {
+            self.path_for_ino(ino).and_then(|path| {
+                ensure_directory_without_symlink(&path)?;
+                let relative = self.relative_for_ino(ino)?;
+                let mut entries = Vec::new();
+                entries.push((ino, FileType::Directory, ".".into()));
+                if ino != ROOT_INO {
+                    let parent_ino = self.parent_ino_for(&relative);
+                    entries.push((parent_ino, FileType::Directory, "..".into()));
                 }
-                let mut child = relative.clone();
-                child.push(entry.file_name());
-                let child_ino = self.remember_path(child);
-                let kind = file_kind(&metadata)?;
-                entries.push((child_ino, kind, entry.file_name()));
-            }
-            Ok(entries)
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    let metadata = fs::symlink_metadata(entry.path())?;
+                    if metadata.file_type().is_symlink() {
+                        continue;
+                    }
+                    let mut child = relative.clone();
+                    child.push(entry.file_name());
+                    let child_ino = self.remember_path(child);
+                    let kind = file_kind(&metadata)?;
+                    entries.push((child_ino, kind, entry.file_name()));
+                }
+                Ok(entries)
+            })
         });
         match result {
             Ok(entries) => {
@@ -857,6 +1184,10 @@ fn unsupported_posix_errno() -> Errno {
     Errno::from_i32(libc::EOPNOTSUPP)
 }
 
+fn unsupported_posix_error<T>() -> anyhow::Result<T> {
+    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP).into())
+}
+
 fn errno_for_error(error: &anyhow::Error) -> Errno {
     if let Some(error) = error.downcast_ref::<std::io::Error>() {
         return errno_for_io_error(error);
@@ -905,9 +1236,33 @@ fn reply_from_unit(result: anyhow::Result<()>, reply: ReplyEmpty) {
     }
 }
 
+fn reply_from_entry_error(result: anyhow::Result<()>, reply: ReplyEntry) {
+    match result {
+        Ok(()) => reply.error(unsupported_posix_errno()),
+        Err(error) => reply.error(errno_for_error(&error)),
+    }
+}
+
+fn reply_from_xattr_error(result: anyhow::Result<()>, reply: ReplyXattr) {
+    match result {
+        Ok(()) => reply.error(unsupported_posix_errno()),
+        Err(error) => reply.error(errno_for_error(&error)),
+    }
+}
+
+fn reply_from_lock_error(result: anyhow::Result<()>, reply: ReplyLock) {
+    match result {
+        Ok(()) => reply.error(unsupported_posix_errno()),
+        Err(error) => reply.error(errno_for_error(&error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_fs::{
+        AgentFsControlKnobs, read_agent_fs_metrics, write_agent_fs_control_profile,
+    };
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
 
@@ -1014,6 +1369,64 @@ mod tests {
     #[test]
     fn unsupported_posix_errno_uses_eopnotsupp() {
         assert_eq!(unsupported_posix_errno().code(), libc::EOPNOTSUPP);
+    }
+
+    #[test]
+    fn control_runtime_applies_delay_and_injected_error() {
+        let dir = tempdir().unwrap();
+        let run_id = Uuid::new_v4().to_string();
+        let profile = AgentFsControlProfile::from_knobs(
+            &run_id,
+            AgentFsControlKnobs {
+                op: Some("write".to_string()),
+                path_contains: Some("src/".to_string()),
+                delay_ms: Some(2),
+                error_errno: Some(libc::EIO),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_agent_fs_control_profile(dir.path(), &profile).unwrap();
+        let runtime = FuseControlRuntime::new(dir.path().to_path_buf(), run_id);
+
+        let outcome = runtime.apply("write", Some("src/lib.rs"), 0, 8);
+
+        assert_eq!(outcome.error_errno, Some(libc::EIO));
+        assert!(outcome.injected_error);
+        assert!(outcome.injected_delay_ms >= 2);
+        assert_eq!(
+            runtime.apply("read", Some("src/lib.rs"), 8, 0).error_errno,
+            None
+        );
+    }
+
+    #[test]
+    fn metrics_state_writes_snapshot() {
+        let dir = tempdir().unwrap();
+        let run_id = Uuid::new_v4().to_string();
+        let metrics = FuseMetricsState::new(dir.path(), &run_id);
+        let started = metrics.begin();
+        metrics.finish(
+            "write",
+            started,
+            FuseMetricFinish {
+                ok: true,
+                read_bytes: 0,
+                write_bytes: 8,
+                throttle_sleep_ms: 3,
+                injected_delay_ms: 2,
+                freeze_wait_ms: 0,
+                injected_error: false,
+            },
+        );
+
+        let snapshot = read_agent_fs_metrics(dir.path(), &run_id).unwrap();
+
+        assert_eq!(snapshot.total.ops, 1);
+        assert_eq!(snapshot.total.ok, 1);
+        assert_eq!(snapshot.total.bytes_written, 8);
+        assert_eq!(snapshot.total.throttle_sleep_ms, 3);
+        assert_eq!(snapshot.by_op["write"].injected_delay_ms, 2);
     }
 
     #[test]

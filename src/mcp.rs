@@ -1,7 +1,9 @@
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use shadox::{
-    Runner, SandboxProfile, SandboxSpec, SeccompProfile, WorkspaceStore, metadata::SCHEMA_VERSION,
+    AgentFsControlKnobs, AgentFsControlProfile, Runner, SandboxProfile, SandboxSpec,
+    SeccompProfile, WorkspaceStore, agent_fs_control_status, clear_agent_fs_control_profile,
+    metadata::SCHEMA_VERSION, read_agent_fs_metrics, write_agent_fs_control_profile,
 };
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
@@ -264,6 +266,39 @@ static TOOL_DEFINITIONS: LazyLock<Value> = LazyLock::new(|| {
                     "run_id": { "type": "string" },
                     "until_seq": { "type": "integer", "minimum": 0 },
                     "until_ts": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "shadox.fs_fuse_metrics",
+            "title": "Agent FS Metrics",
+            "description": "Read live FUSE-backed agent filesystem I/O metrics for a run.",
+            "annotations": read_only_annotations(),
+            "inputSchema": journal_schema()
+        },
+        {
+            "name": "shadox.fs_fuse_control",
+            "title": "Agent FS Control",
+            "description": "Set, inspect, or clear FUSE-backed agent filesystem control knobs for a run.",
+            "annotations": mutating_annotations(false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "default": "." },
+                    "run_id": { "type": "string" },
+                    "clear": { "type": "boolean", "default": false },
+                    "op": { "type": "string" },
+                    "path_contains": { "type": "string" },
+                    "max_iops": { "type": "integer", "minimum": 1 },
+                    "read_bytes_per_second": { "type": "integer", "minimum": 1 },
+                    "write_bytes_per_second": { "type": "integer", "minimum": 1 },
+                    "delay_ms": { "type": "integer", "minimum": 0 },
+                    "error": { "type": "string" },
+                    "error_errno": { "type": "integer", "minimum": 1 },
+                    "freeze": { "type": "boolean", "default": false },
+                    "freeze_timeout_ms": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["run_id"],
                 "additionalProperties": false
@@ -649,8 +684,45 @@ fn call_tool(config: &McpServerConfig<'_>, params: Option<&Value>) -> anyhow::Re
                 store.restore_operation_journal(run_id, until_seq, until_ts)?,
             )?))
         }
+        "shadox.fs_fuse_metrics" => {
+            let run_id = required_str(arguments, "run_id")?;
+            Ok(tool_json_result(&serde_json::to_value(
+                read_agent_fs_metrics(workspace_arg(arguments), run_id)?,
+            )?))
+        }
+        "shadox.fs_fuse_control" => Ok(tool_json_result(&serde_json::to_value(
+            run_fs_fuse_control_tool(arguments)?,
+        )?)),
         other => bail!("unknown tool: {other}"),
     }
+}
+
+fn run_fs_fuse_control_tool(arguments: &Value) -> anyhow::Result<shadox::AgentFsControlReport> {
+    let run_id = required_str(arguments, "run_id")?;
+    let workspace = workspace_arg(arguments);
+    if optional_bool(arguments, "clear").unwrap_or(false) {
+        return clear_agent_fs_control_profile(workspace, run_id);
+    }
+    let error_errno = parse_agent_fs_errno(
+        optional_str(arguments, "error"),
+        optional_i32(arguments, "error_errno")?,
+    )?;
+    let knobs = AgentFsControlKnobs {
+        op: optional_str(arguments, "op").map(str::to_string),
+        path_contains: optional_str(arguments, "path_contains").map(str::to_string),
+        max_iops: optional_u64(arguments, "max_iops"),
+        read_bytes_per_second: optional_u64(arguments, "read_bytes_per_second"),
+        write_bytes_per_second: optional_u64(arguments, "write_bytes_per_second"),
+        delay_ms: optional_u64(arguments, "delay_ms"),
+        error_errno,
+        freeze: optional_bool(arguments, "freeze").unwrap_or(false),
+        freeze_timeout_ms: optional_u64(arguments, "freeze_timeout_ms"),
+    };
+    if !knobs.has_effect() {
+        return agent_fs_control_status(workspace, run_id);
+    }
+    let profile = AgentFsControlProfile::from_knobs(run_id, knobs)?;
+    write_agent_fs_control_profile(workspace, &profile)
 }
 
 fn validate_tool_call_params(params: &Value) -> anyhow::Result<()> {
@@ -1037,6 +1109,14 @@ fn optional_u64(arguments: &Value, key: &str) -> Option<u64> {
     arguments.get(key).and_then(Value::as_u64)
 }
 
+fn optional_i32(arguments: &Value, key: &str) -> anyhow::Result<Option<i32>> {
+    arguments
+        .get(key)
+        .and_then(Value::as_i64)
+        .map(|value| i32::try_from(value).with_context(|| format!("{key} is too large")))
+        .transpose()
+}
+
 fn optional_usize(arguments: &Value, key: &str) -> anyhow::Result<Option<usize>> {
     optional_u64(arguments, key)
         .map(|value| usize::try_from(value).with_context(|| format!("{key} is too large")))
@@ -1056,6 +1136,26 @@ fn optional_path_array(arguments: &Value, key: &str) -> anyhow::Result<Vec<PathB
         .into_iter()
         .map(PathBuf::from)
         .collect())
+}
+
+fn parse_agent_fs_errno(named: Option<&str>, explicit: Option<i32>) -> anyhow::Result<Option<i32>> {
+    match (named, explicit) {
+        (None, None) => Ok(None),
+        (None, Some(errno)) => Ok(Some(errno)),
+        (Some(_), Some(_)) => Err(anyhow::anyhow!("use either error or error_errno, not both")),
+        (Some(named), None) => Ok(Some(errno_name_to_code(named)?)),
+    }
+}
+
+fn errno_name_to_code(name: &str) -> anyhow::Result<i32> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "eio" => Ok(5),
+        "eacces" | "permission" => Ok(13),
+        "enospc" | "no-space" => Ok(28),
+        "etimedout" | "timeout" => Ok(110),
+        "enotconn" | "disconnect" | "disconnected" => Ok(107),
+        other => Err(anyhow::anyhow!("unsupported agent fs error: {other}")),
+    }
 }
 
 fn optional_str_array(arguments: &Value, key: &str) -> anyhow::Result<Option<Vec<String>>> {
