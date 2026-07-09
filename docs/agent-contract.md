@@ -6,13 +6,13 @@ This file is the canonical guide embedded by `shadox agent-guide`. Update this d
 
 For framework-level positioning, see [Ecosystem Positioning](ecosystem-positioning.md).
 
-## Positioning Boundary
+## Positioning
 
-Treat shadox as an agent runtime control plane, not as a hardened sandbox boundary by itself. Its core guarantee is observable and reversible command execution: policy explanation, traces, summaries, diagnostics, checkpointing, rollback, replay, and agent-readable recovery state.
+Treat shadox as an agent runtime control plane. Its core guarantee is observable and reversible command execution: policy explanation, traces, summaries, diagnostics, checkpointing, rollback, replay, and agent-readable recovery state.
 
-The built-in Linux execution path uses native restrictions such as `no_new_privs`, rlimits, Landlock, and seccomp. These are useful enforcement primitives, but agents should not present them as a hardened multi-tenant or adversarial-code isolation guarantee.
+The built-in Linux execution path uses native restrictions such as `no_new_privs`, rlimits, Landlock, and seccomp. For adversarial or multi-tenant workloads, run shadox inside the trusted boundary supplied by the caller's environment.
 
-When a task requires hardened isolation, the caller should supply that boundary outside the shadox contract, for example by running shadox inside a trusted container, microVM, remote runner, or dedicated sandbox, or by asking shadox to execute a command that is already wrapped by one. Shadox should remain provider-neutral: do not assume or require provider-specific CLI switches. The stable contract is ordinary command execution plus observability and recovery.
+Shadox stays provider-neutral. The stable contract is ordinary command execution plus observability, recovery, and agent-readable state.
 
 ## Discovery
 
@@ -127,8 +127,8 @@ shadox fs fuse-control <run_id> --workspace . --clear
 
 Use these controls to test coding tools under slow, failing, or hung workspace I/O. Do not treat them as a general-purpose QoS system or a hardened isolation mechanism.
 
-## V1 Boundary
+## Workspace Levels
 
-V1 journals command-boundary diffs. It can recover to `checkpoint_before`, `checkpoint_after`, or a replay prefix of the path-level journal. The V2 redo foundation can also replay operation-level journals with `op-replay`, including write offsets and content-addressed payload objects.
+The default workspace mode journals command-boundary diffs. It can recover to `checkpoint_before`, `checkpoint_after`, or a replay prefix of the path-level journal.
 
-For write-level time travel, build with `--features fuse` and run commands through `shadox fs mount <backing> <mountpoint> --workspace <backing>`. The FUSE passthrough adapter feeds operation events into the same store, so the recovery workflow remains `op-journal` and `op-replay`.
+The optional FUSE-backed agent FS records operation-level events, including write offsets and content-addressed payload objects. Build with `--features fuse` and run commands through `shadox fs mount <backing> <mountpoint> --workspace <backing>`. The recovery workflow remains `op-journal`, `op-replay`, and `op-restore`; the I/O dashboard and knobs are exposed through `fuse-metrics` and `fuse-control`.

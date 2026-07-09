@@ -1,73 +1,100 @@
-<svg width="1100" height="650" viewBox="0 0 1100 650" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
+<svg width="1200" height="720" viewBox="0 0 1200 720" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
   <title id="title">shadox architecture</title>
-  <desc id="desc">Architecture diagram showing shadox between agent frameworks and execution environments.</desc>
+  <desc id="desc">Architecture diagram for shadox as the command transaction layer between coding agents, execution environments, workspace recovery, and agent FS controls.</desc>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1100" y2="650" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#07111F"/>
-      <stop offset="1" stop-color="#111827"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="720" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F8FBFF"/>
+      <stop offset="1" stop-color="#EDF5FF"/>
     </linearGradient>
-    <linearGradient id="core" x1="276" y1="201" x2="829" y2="448" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#12314F"/>
-      <stop offset="0.48" stop-color="#0F4C66"/>
-      <stop offset="1" stop-color="#2B2E63"/>
+    <linearGradient id="core" x1="402" y1="172" x2="795" y2="458" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0D6EFD"/>
+      <stop offset="0.52" stop-color="#12B886"/>
+      <stop offset="1" stop-color="#6F42C1"/>
     </linearGradient>
-    <linearGradient id="accent" x1="260" y1="187" x2="838" y2="459" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#4DD7A8"/>
-      <stop offset="0.55" stop-color="#5BA8FF"/>
-      <stop offset="1" stop-color="#B08CFF"/>
+    <linearGradient id="dark" x1="396" y1="166" x2="804" y2="466" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#071525"/>
+      <stop offset="1" stop-color="#10192E"/>
     </linearGradient>
-    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#020617" flood-opacity="0.34"/>
+    <filter id="cardShadow" x="-8%" y="-10%" width="116%" height="128%" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#27405F" flood-opacity="0.14"/>
     </filter>
-    <marker id="arrow" markerWidth="14" markerHeight="14" refX="11" refY="7" orient="auto" markerUnits="strokeWidth">
-      <path d="M2 2L12 7L2 12" stroke="#7DD3FC" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <marker id="arrowBlue" markerWidth="14" markerHeight="14" refX="11" refY="7" orient="auto" markerUnits="strokeWidth">
+      <path d="M2 2L12 7L2 12" stroke="#3178C6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="14" markerHeight="14" refX="11" refY="7" orient="auto" markerUnits="strokeWidth">
+      <path d="M2 2L12 7L2 12" stroke="#12B886" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
   </defs>
-  <rect width="1100" height="650" rx="30" fill="url(#bg)"/>
-  <text x="550" y="62" text-anchor="middle" fill="#F8FAFC" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="32" font-weight="760" letter-spacing="0">shadox in the agent stack</text>
-  <text x="550" y="94" text-anchor="middle" fill="#9FB4CA" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="480" letter-spacing="0">frameworks orchestrate intent; shadox manages command side effects</text>
 
-  <g filter="url(#shadow)">
-    <rect x="70" y="146" width="270" height="154" rx="18" fill="#0B1728" stroke="#20344D" stroke-width="2"/>
-    <text x="205" y="181" text-anchor="middle" fill="#E5EEF8" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="720" letter-spacing="0">Agent / Planner</text>
-    <text x="205" y="215" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">decides what to do next</text>
-    <text x="205" y="242" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">uses summaries and traces</text>
-    <text x="205" y="269" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">plans recovery or commit</text>
+  <rect width="1200" height="720" rx="32" fill="url(#bg)"/>
+  <rect x="32" y="32" width="1136" height="656" rx="28" fill="#FFFFFF" stroke="#D8E6F7" stroke-width="1.5"/>
 
-    <rect x="70" y="350" width="270" height="154" rx="18" fill="#0B1728" stroke="#20344D" stroke-width="2"/>
-    <text x="205" y="385" text-anchor="middle" fill="#E5EEF8" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="720" letter-spacing="0">Agent Framework</text>
-    <text x="205" y="419" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">LangGraph, MCP clients</text>
-    <text x="205" y="446" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">OpenAI Agents SDK</text>
-    <text x="205" y="473" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">AutoGen, IDE agents, CI bots</text>
+  <text x="600" y="82" text-anchor="middle" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="34" font-weight="780" letter-spacing="0">shadox wraps every agent command as a transaction</text>
+  <text x="600" y="114" text-anchor="middle" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="520" letter-spacing="0">trace what happened, recover workspace state, and shape agent FS behavior when needed</text>
 
-    <rect x="388" y="182" width="324" height="286" rx="24" fill="url(#core)" stroke="url(#accent)" stroke-width="3"/>
-    <text x="550" y="226" text-anchor="middle" fill="#F8FAFC" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="30" font-weight="780" letter-spacing="0">shadox</text>
-    <text x="550" y="257" text-anchor="middle" fill="#CAE6F4" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="560" letter-spacing="0">command transaction layer</text>
-    <rect x="430" y="288" width="240" height="34" rx="17" fill="#08111F" fill-opacity="0.72" stroke="#284A6A"/>
-    <text x="550" y="310" text-anchor="middle" fill="#DDF7FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="580" letter-spacing="0">trace + summary + diagnostics</text>
-    <rect x="430" y="338" width="240" height="34" rx="17" fill="#08111F" fill-opacity="0.72" stroke="#284A6A"/>
-    <text x="550" y="360" text-anchor="middle" fill="#DDF7FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="580" letter-spacing="0">checkpoint + diff + rollback</text>
-    <rect x="430" y="388" width="240" height="34" rx="17" fill="#08111F" fill-opacity="0.72" stroke="#284A6A"/>
-    <text x="550" y="410" text-anchor="middle" fill="#DDF7FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="580" letter-spacing="0">replay + materialize + commit</text>
+  <g filter="url(#cardShadow)">
+    <rect x="76" y="178" width="258" height="244" rx="18" fill="#F8FBFF" stroke="#D7E4F3" stroke-width="1.5"/>
+    <rect x="96" y="198" width="74" height="30" rx="15" fill="#E7F5FF" stroke="#B6DAFF"/>
+    <text x="133" y="218" text-anchor="middle" fill="#0D6EFD" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="760">agent</text>
+    <text x="104" y="265" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="760">Coding agent</text>
+    <text x="104" y="301" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15">LangGraph, OpenAI Agents SDK,</text>
+    <text x="104" y="324" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15">AutoGen, IDE agents, CI bots</text>
+    <rect x="104" y="354" width="188" height="36" rx="10" fill="#FFFFFF" stroke="#D7E4F3"/>
+    <text x="198" y="377" text-anchor="middle" fill="#334155" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="620">CLI or MCP tools</text>
 
-    <rect x="760" y="146" width="270" height="154" rx="18" fill="#0B1728" stroke="#20344D" stroke-width="2"/>
-    <text x="895" y="181" text-anchor="middle" fill="#E5EEF8" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="720" letter-spacing="0">Execution Environment</text>
-    <text x="895" y="215" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">local Linux, WSL, CI</text>
-    <text x="895" y="242" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">container, VM, remote runner</text>
-    <text x="895" y="269" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">caller supplies hard boundary</text>
+    <rect x="866" y="178" width="258" height="244" rx="18" fill="#F8FBFF" stroke="#D7E4F3" stroke-width="1.5"/>
+    <rect x="886" y="198" width="94" height="30" rx="15" fill="#ECFDF5" stroke="#B7E8D4"/>
+    <text x="933" y="218" text-anchor="middle" fill="#0C8F68" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="760">runtime</text>
+    <text x="894" y="265" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="24" font-weight="760">Execution target</text>
+    <text x="894" y="301" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15">Linux, WSL, CI runner,</text>
+    <text x="894" y="324" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15">container, VM, remote sandbox</text>
+    <rect x="894" y="354" width="184" height="36" rx="10" fill="#FFFFFF" stroke="#D7E4F3"/>
+    <text x="986" y="377" text-anchor="middle" fill="#334155" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="620">ordinary command</text>
 
-    <rect x="760" y="350" width="270" height="154" rx="18" fill="#0B1728" stroke="#20344D" stroke-width="2"/>
-    <text x="895" y="385" text-anchor="middle" fill="#E5EEF8" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="720" letter-spacing="0">Workspace State</text>
-    <text x="895" y="419" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">content-addressed objects</text>
-    <text x="895" y="446" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">checkpoints and redo logs</text>
-    <text x="895" y="473" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" letter-spacing="0">time-travel views</text>
+    <rect x="392" y="160" width="416" height="294" rx="26" fill="url(#dark)" stroke="url(#core)" stroke-width="3"/>
+    <text x="600" y="210" text-anchor="middle" fill="#FFFFFF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="32" font-weight="800">shadox</text>
+    <text x="600" y="240" text-anchor="middle" fill="#BDD7F2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="600">command transaction core</text>
+
+    <rect x="432" y="274" width="152" height="50" rx="14" fill="#0E2B3E" stroke="#236B8E"/>
+    <text x="508" y="296" text-anchor="middle" fill="#AEE8FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">TRACE</text>
+    <text x="508" y="313" text-anchor="middle" fill="#D9F4FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">events + summary</text>
+
+    <rect x="616" y="274" width="152" height="50" rx="14" fill="#0C2F28" stroke="#179A77"/>
+    <text x="692" y="296" text-anchor="middle" fill="#91F2D4" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">RECOVER</text>
+    <text x="692" y="313" text-anchor="middle" fill="#D5FFF2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">rollback + replay</text>
+
+    <rect x="432" y="346" width="152" height="50" rx="14" fill="#1C1B3D" stroke="#695BD6"/>
+    <text x="508" y="368" text-anchor="middle" fill="#CBC4FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">CONTROL</text>
+    <text x="508" y="385" text-anchor="middle" fill="#ECE9FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">agent FS knobs</text>
+
+    <rect x="616" y="346" width="152" height="50" rx="14" fill="#172033" stroke="#4A6FBF"/>
+    <text x="692" y="368" text-anchor="middle" fill="#C3D7FF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700">DISCOVER</text>
+    <text x="692" y="385" text-anchor="middle" fill="#E5EEFF" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">guide + capabilities</text>
   </g>
 
-  <path d="M342 426H386" stroke="#7DD3FC" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/>
-  <path d="M714 426H758" stroke="#7DD3FC" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/>
-  <path d="M714 224H758" stroke="#7DD3FC" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/>
-  <path d="M344 224H388" stroke="#7DD3FC" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/>
-  <path d="M550 469V552" stroke="#4DD7A8" stroke-width="3" stroke-linecap="round" marker-end="url(#arrow)"/>
-  <rect x="334" y="552" width="432" height="52" rx="16" fill="#0B1728" stroke="#1F364F" stroke-width="2"/>
-  <text x="550" y="584" text-anchor="middle" fill="#A8BCD2" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="560" letter-spacing="0">provider-neutral: shadox observes commands, not container brands</text>
+  <path d="M334 300H388" stroke="#3178C6" stroke-width="3" stroke-linecap="round" marker-end="url(#arrowBlue)"/>
+  <path d="M808 300H862" stroke="#3178C6" stroke-width="3" stroke-linecap="round" marker-end="url(#arrowBlue)"/>
+  <path d="M862 342H811" stroke="#12B886" stroke-width="3" stroke-linecap="round" marker-end="url(#arrowGreen)"/>
+  <path d="M389 342H338" stroke="#12B886" stroke-width="3" stroke-linecap="round" marker-end="url(#arrowGreen)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="142" y="512" width="310" height="116" rx="18" fill="#FFFFFF" stroke="#D7E4F3" stroke-width="1.5"/>
+    <text x="172" y="550" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="760">Workspace store</text>
+    <text x="172" y="579" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">checkpoints, content objects, redo logs</text>
+    <text x="172" y="603" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">verify, repair, GC, prune</text>
+
+    <rect x="486" y="512" width="310" height="116" rx="18" fill="#FFFFFF" stroke="#D7E4F3" stroke-width="1.5"/>
+    <text x="516" y="550" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="760">Agent FS sidecars</text>
+    <text x="516" y="579" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">fuse-metrics: I/O dashboard data</text>
+    <text x="516" y="603" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">fuse-control: IOPS, delay, errno, freeze</text>
+
+    <rect x="830" y="512" width="228" height="116" rx="18" fill="#FFFFFF" stroke="#D7E4F3" stroke-width="1.5"/>
+    <text x="860" y="550" fill="#0F172A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="760">Boundary model</text>
+    <text x="860" y="579" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">provider-neutral runtime layer</text>
+    <text x="860" y="603" fill="#52657A" font-family="Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14">composes with your sandbox</text>
+  </g>
+
+  <path d="M520 454C474 488 410 512 348 512" stroke="#94A3B8" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M600 454V508" stroke="#94A3B8" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M704 454C744 492 842 512 944 512" stroke="#94A3B8" stroke-width="2.5" stroke-linecap="round"/>
 </svg>

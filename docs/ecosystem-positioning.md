@@ -18,6 +18,7 @@ The stable contract is ordinary command execution plus agent-readable state:
 - final JSON summary after a run
 - failure classification and diagnostics
 - workspace checkpoint, diff, rollback, commit, replay, and materialize
+- optional agent FS metrics and I/O controls
 
 Shadox is intentionally not an agent framework, not a container runtime, and not a hardened isolation boundary by itself.
 
@@ -81,6 +82,8 @@ shadox.fs_checkpoint
 shadox.fs_rollback
 shadox.fs_materialize
 shadox.fs_replay
+shadox.fs_fuse_metrics
+shadox.fs_fuse_control
 ```
 
 The MCP layer should stay thin. It should expose shadox commands and reports; it should not become a planner, a container adapter, or a separate execution semantics.
@@ -121,6 +124,7 @@ Shadox owns:
 - failure classification
 - diagnostic hints
 - workspace recovery and time-travel views
+- agent FS I/O metrics and scoped fault controls
 - agent-facing discovery docs and capabilities
 
 Shadox does not own:
