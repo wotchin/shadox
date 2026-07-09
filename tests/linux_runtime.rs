@@ -8,11 +8,16 @@ use shadox::config::{
 };
 use shadox::report::FailureKind;
 use shadox::runner::Runner;
+use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+
+mod support;
+
+use support::mcp::{call_mcp_tool, close_mcp, initialize_mcp, read_json_line, spawn_mcp};
 
 #[test]
 fn trace_stdout_is_jsonl_only() {
@@ -132,6 +137,13 @@ fn versioned_workspace_commits_successful_run() {
     assert!(!fs.rolled_back);
     assert_eq!(fs.changed_files, 1);
     assert!(fs.journal_path.is_file());
+    assert!(
+        fs.journal_path
+            .to_string_lossy()
+            .contains(".shadox/fs/journals/compacted/"),
+        "expected committed run journal to be compacted: {:?}",
+        fs.journal_path
+    );
 
     let store = WorkspaceStore::open(&workspace).unwrap();
     assert_eq!(store.head().unwrap(), Some(fs.checkpoint_after));
@@ -162,9 +174,200 @@ fn versioned_workspace_rolls_back_failed_run() {
     );
     assert!(!fs.committed);
     assert!(fs.rolled_back);
-    assert!(fs.rollback.is_some());
+    let rollback = fs.rollback.as_ref().unwrap();
+    assert_eq!(rollback.checkpoint_id, fs.checkpoint_before);
     assert_eq!(fs.changed_files, 1);
     assert!(fs.journal_path.is_file());
+    assert!(
+        !fs.journal_path
+            .to_string_lossy()
+            .contains(".shadox/fs/journals/compacted/"),
+        "failed run journal should not be compacted: {:?}",
+        fs.journal_path
+    );
+    assert_ne!(fs.checkpoint_before, fs.checkpoint_after);
+
+    let store = WorkspaceStore::open(&workspace).unwrap();
+    assert_eq!(
+        store.head().unwrap().as_deref(),
+        Some(fs.checkpoint_before.as_str())
+    );
+}
+
+#[test]
+fn mcp_stdio_runs_command_and_returns_summary() {
+    let dir = tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let summary = dir.path().join("summary.json");
+
+    let mut child = spawn_mcp();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    initialize_mcp(&mut stdin, &mut reader);
+    call_mcp_tool(
+        &mut stdin,
+        2,
+        "shadox.run",
+        serde_json::json!({
+            "profile": "permissive-observe",
+            "no_landlock": true,
+            "seccomp_profile": "off",
+            "trace": trace.to_string_lossy(),
+            "summary": summary.to_string_lossy(),
+            "command": ["/bin/echo", "hello"]
+        }),
+    );
+
+    let called = read_json_line(&mut reader);
+    let report = &called["result"]["structuredContent"];
+    assert_eq!(called["result"]["isError"], false);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["failure"]["kind"], "success");
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["profile"], "permissive-observe");
+    assert!(
+        report["output"]["stdout_tail"]
+            .as_str()
+            .unwrap()
+            .contains("hello")
+    );
+    assert!(trace.is_file());
+    assert!(summary.is_file());
+
+    close_mcp(child, stdin);
+}
+
+#[test]
+fn mcp_stdio_commits_successful_versioned_workspace_run() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("a.txt"), "one").unwrap();
+
+    let mut child = spawn_mcp();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    initialize_mcp(&mut stdin, &mut reader);
+    call_mcp_tool(
+        &mut stdin,
+        2,
+        "shadox.run",
+        serde_json::json!({
+            "profile": "permissive-observe",
+            "no_landlock": true,
+            "seccomp_profile": "off",
+            "versioned_workspace": workspace.to_string_lossy(),
+            "commit_on_success": true,
+            "command": [
+                "/bin/sh",
+                "-c",
+                "printf two > \"$1/a.txt\"",
+                "mcp-versioned-workspace",
+                workspace.to_string_lossy()
+            ]
+        }),
+    );
+
+    let called = read_json_line(&mut reader);
+    let report = &called["result"]["structuredContent"];
+    let checkpoint_after = report["fs"]["checkpoint_after"].as_str().unwrap();
+    assert_eq!(called["result"]["isError"], false);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["failure"]["kind"], "success");
+    assert_eq!(report["exit_code"], 0);
+    assert_eq!(report["fs"]["committed"], true);
+    assert_eq!(report["fs"]["rolled_back"], false);
+    assert_eq!(report["fs"]["changed_files"], 1);
+    let journal_path = report["fs"]["journal_path"].as_str().unwrap();
+    assert!(
+        journal_path.contains(".shadox/fs/journals/compacted/"),
+        "expected committed run journal to be compacted: {journal_path}"
+    );
+    assert!(Path::new(journal_path).is_file());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "two"
+    );
+
+    let store = WorkspaceStore::open(&workspace).unwrap();
+    assert_eq!(store.head().unwrap().as_deref(), Some(checkpoint_after));
+
+    close_mcp(child, stdin);
+}
+
+#[test]
+fn mcp_stdio_rolls_back_failed_versioned_workspace_run() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("a.txt"), "one").unwrap();
+
+    let mut child = spawn_mcp();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    initialize_mcp(&mut stdin, &mut reader);
+    call_mcp_tool(
+        &mut stdin,
+        2,
+        "shadox.run",
+        serde_json::json!({
+            "profile": "permissive-observe",
+            "no_landlock": true,
+            "seccomp_profile": "off",
+            "versioned_workspace": workspace.to_string_lossy(),
+            "rollback_on_failure": true,
+            "command": [
+                "/bin/sh",
+                "-c",
+                "printf bad > \"$1/a.txt\"; exit 7",
+                "mcp-versioned-workspace",
+                workspace.to_string_lossy()
+            ]
+        }),
+    );
+
+    let called = read_json_line(&mut reader);
+    let report = &called["result"]["structuredContent"];
+    assert_eq!(called["result"]["isError"], false);
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["exit_code"], 7);
+    assert_eq!(report["failure"]["kind"], "exit_non_zero");
+    assert_eq!(report["fs"]["committed"], false);
+    assert_eq!(report["fs"]["rolled_back"], true);
+    assert_eq!(report["fs"]["changed_files"], 1);
+    let fs = &report["fs"];
+    let checkpoint_before = fs["checkpoint_before"].as_str().unwrap();
+    let checkpoint_after = fs["checkpoint_after"].as_str().unwrap();
+    assert_ne!(checkpoint_before, checkpoint_after);
+    let journal_path = fs["journal_path"].as_str().unwrap();
+    assert!(
+        journal_path.contains(".shadox/fs/journals/"),
+        "expected failed run journal to remain queryable: {journal_path}"
+    );
+    assert!(
+        !journal_path.contains(".shadox/fs/journals/compacted/"),
+        "failed run journal should not be compacted: {journal_path}"
+    );
+    assert!(Path::new(journal_path).is_file());
+    let rollback = &fs["rollback"];
+    assert_eq!(rollback["checkpoint_id"], checkpoint_before);
+    assert_eq!(rollback["restored_files"], 1);
+    assert_eq!(rollback["removed_paths"], 0);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("a.txt")).unwrap(),
+        "one"
+    );
+
+    let store = WorkspaceStore::open(&workspace).unwrap();
+    assert_eq!(store.head().unwrap().as_deref(), Some(checkpoint_before));
+
+    close_mcp(child, stdin);
 }
 
 fn versioned_workspace_spec(

@@ -2,9 +2,11 @@ use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use shadox::{
     FsSpec, LimitsSpec, ObserveSpec, ProcessSpec, Runner, SandboxProfile, SandboxSpec,
-    SeccompProfile, WorkspaceStore,
+    SeccompProfile, WorkspaceStore, metadata::SCHEMA_VERSION,
 };
 use std::path::PathBuf;
+
+mod mcp;
 
 const AGENT_GUIDE_MARKDOWN: &str = include_str!("../docs/agent-contract.md");
 const AGENT_GUIDE_SOURCE: &str = "docs/agent-contract.md";
@@ -29,12 +31,14 @@ enum Command {
     AgentGuide(AgentGuideArgs),
     /// Print machine-readable runtime capabilities for agents.
     Capabilities(CapabilitiesArgs),
-    /// Run one command with isolation policy, tracing, and optional workspace recovery.
+    /// Run one command with runtime guardrails, tracing, and optional workspace recovery.
     Run(RunArgs),
     /// Show the effective policy without running the command.
     Explain(ExplainArgs),
     /// Manage versioned workspace checkpoints, journals, replay, and rollback.
     Fs(FsArgs),
+    /// Serve shadox tools over MCP stdio.
+    Mcp(McpArgs),
 }
 
 #[derive(Debug, Args)]
@@ -62,6 +66,9 @@ struct CapabilitiesArgs {
     #[arg(long, value_enum, default_value = "json")]
     format: CapabilitiesFormat,
 }
+
+#[derive(Debug, Args)]
+struct McpArgs {}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CapabilitiesFormat {
@@ -269,6 +276,14 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&Runner::explain(&spec))?);
         }
         Command::Fs(args) => run_fs_command(args)?,
+        Command::Mcp(_args) => mcp::run_stdio(mcp::McpServerConfig {
+            protocol_version: "2025-11-25",
+            server_version: env!("CARGO_PKG_VERSION"),
+            agent_guide_markdown: AGENT_GUIDE_MARKDOWN,
+            agent_guide_source: AGENT_GUIDE_SOURCE,
+            capabilities_json: AGENT_CAPABILITIES_JSON,
+            capabilities_source: AGENT_CAPABILITIES_SOURCE,
+        })?,
     }
     Ok(())
 }
@@ -280,7 +295,7 @@ fn print_agent_guide(args: AgentGuideArgs) -> anyhow::Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "schema_version": 1,
+                    "schema_version": SCHEMA_VERSION,
                     "kind": "shadox.agent_guide",
                     "source": AGENT_GUIDE_SOURCE,
                     "format": "markdown",
@@ -355,34 +370,16 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
     match args.command {
         FsCommand::Init(args) => {
             let store = WorkspaceStore::open(args.workspace)?;
-            let head = store.head()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "initialized": true,
-                    "head": head,
-                }))?
-            );
+            println!("{}", serde_json::to_string_pretty(&store.init_report()?)?);
         }
         FsCommand::Checkpoint(args) => {
             let store = WorkspaceStore::open(args.workspace)?;
-            let checkpoint = store.create_checkpoint(args.message, args.source_run_id, true)?;
-            if let Some(run_id) = args.source_run_id {
-                let mut compact = store.compact_run_journals(run_id)?;
-                compact.checkpoint_id = checkpoint.checkpoint_id.clone();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "checkpoint": checkpoint.summary(),
-                        "compact": compact,
-                    }))?
-                );
-            } else {
-                println!("{}", serde_json::to_string_pretty(&checkpoint.summary())?);
-            }
+            let report =
+                store.create_checkpoint_with_commit_report(args.message, args.source_run_id)?;
+            println!("{}", serde_json::to_string_pretty(&report.summary())?);
         }
         FsCommand::Diff(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let diff = store.diff_checkpoints(&args.from, &args.to)?;
             println!("{}", serde_json::to_string_pretty(&diff)?);
         }
@@ -397,12 +394,12 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Log(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let checkpoints = store.list_checkpoints()?;
             println!("{}", serde_json::to_string_pretty(&checkpoints)?);
         }
         FsCommand::Verify(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let report = store.verify()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -412,17 +409,17 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Materialize(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let report = store.materialize(&args.checkpoint, args.destination, args.force)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Status(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let report = store.status()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Replay(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let report = store.replay_journal(
                 &args.run_id,
                 args.until_seq,
@@ -433,12 +430,12 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Journal(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let events = store.list_journal(&args.run_id)?;
             println!("{}", serde_json::to_string_pretty(&events)?);
         }
         FsCommand::OpReplay(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let report = store.replay_operation_journal(
                 &args.run_id,
                 args.until_seq,
@@ -449,7 +446,7 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::OpJournal(args) => {
-            let store = WorkspaceStore::open(args.workspace)?;
+            let store = WorkspaceStore::open_read_only(args.workspace)?;
             let events = store.list_operation_journal(&args.run_id)?;
             println!("{}", serde_json::to_string_pretty(&events)?);
         }

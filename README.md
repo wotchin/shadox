@@ -214,6 +214,7 @@ Shadox is a research-oriented project that is ready for controlled developer wor
 
 ## Docs
 
+- [Technical Deep Dive Blog Draft](docs/blog/introducing-shadox-agent-runtime-control-plane.md)
 - [Agent Contract](docs/agent-contract.md)
 - [Ecosystem Positioning](docs/ecosystem-positioning.md)
 - [Versioned Workspace Design](docs/versioned-workspace.md)

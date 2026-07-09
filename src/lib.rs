@@ -19,9 +19,11 @@ pub use report::{EnvReport, RunReport, VersionedFsReport};
 pub use runner::Runner;
 pub use trace::{Finding, TraceEvent};
 pub use versioned_fs::{
-    WorkspaceChange, WorkspaceCheckpoint, WorkspaceCommitReport, WorkspaceDiff, WorkspaceGcReport,
-    WorkspaceJournalEvent, WorkspaceJournalOp, WorkspaceMaterializeReport, WorkspaceOperation,
-    WorkspaceOperationEvent, WorkspaceOperationRecorder, WorkspaceOperationRecorderOutcome,
-    WorkspaceOperationReplayReport, WorkspaceReplayReport, WorkspaceStatusReport, WorkspaceStore,
-    WorkspaceTransaction, WorkspaceVerifyReport,
+    WorkspaceChange, WorkspaceCheckpoint, WorkspaceCheckpointCreateReport,
+    WorkspaceCheckpointCreateSummaryReport, WorkspaceCheckpointSummary, WorkspaceCommitReport,
+    WorkspaceDiff, WorkspaceGcReport, WorkspaceInitReport, WorkspaceJournalEvent,
+    WorkspaceJournalOp, WorkspaceMaterializeReport, WorkspaceOperation, WorkspaceOperationEvent,
+    WorkspaceOperationRecorder, WorkspaceOperationRecorderOutcome, WorkspaceOperationReplayReport,
+    WorkspaceReplayReport, WorkspaceStatusReport, WorkspaceStore, WorkspaceTransaction,
+    WorkspaceVerifyReport,
 };

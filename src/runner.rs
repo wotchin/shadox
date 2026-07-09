@@ -60,7 +60,7 @@ impl Runner {
             "agent_contract": {
                 "trace": "JSONL event stream for live agent consumption",
                 "summary": "final JSON report with failure classification and hints",
-                "policy": "effective isolation policy is explicit before run",
+                "policy": "effective runtime guardrails are explicit before run",
                 "recovery": "versioned workspace fields describe checkpoints, diffs, rollback, and commit state"
             }
         })

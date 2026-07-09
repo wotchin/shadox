@@ -1,3 +1,6 @@
+use crate::metadata::SCHEMA_VERSION;
+use anyhow::Context;
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +19,7 @@ const COMPACTED_DIR: &str = "compacted";
 const RESTORE_DIR: &str = "restores";
 const REF_DIR: &str = "refs";
 const HEAD_REF: &str = "head";
+const LOCK_FILE: &str = "lock";
 const IGNORED_DIRS: &[&str] = &[".git", ".shadox", "target", "node_modules"];
 const FS_JOURNAL_SCHEMA_VERSION: u32 = 1;
 const FS_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -109,6 +113,12 @@ pub struct WorkspaceVerifyReport {
     pub checkpoint_count: usize,
     pub object_count: usize,
     #[serde(default)]
+    pub invalid_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub invalid_refs: Vec<String>,
+    #[serde(default)]
+    pub invalid_journals: Vec<String>,
+    #[serde(default)]
     pub missing_objects: Vec<String>,
     #[serde(default)]
     pub corrupt_objects: Vec<String>,
@@ -122,12 +132,45 @@ pub struct WorkspaceGcReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceInitReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub initialized: bool,
+    pub head: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceCommitReport {
     pub checkpoint_id: String,
     pub source_run_id: Option<Uuid>,
     pub compacted_journals: usize,
     pub journal_path: Option<PathBuf>,
     pub operation_journal_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceCheckpointCreateReport {
+    pub checkpoint: WorkspaceCheckpoint,
+    pub commit: Option<WorkspaceCommitReport>,
+}
+
+impl WorkspaceCheckpointCreateReport {
+    pub fn summary(&self) -> WorkspaceCheckpointCreateSummaryReport {
+        WorkspaceCheckpointCreateSummaryReport {
+            schema_version: SCHEMA_VERSION,
+            kind: "shadox.fs_checkpoint".to_string(),
+            checkpoint: self.checkpoint.summary(),
+            compact: self.commit.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceCheckpointCreateSummaryReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub checkpoint: WorkspaceCheckpointSummary,
+    pub compact: Option<WorkspaceCommitReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -223,9 +266,13 @@ pub struct WorkspaceOperationEvent {
 pub enum WorkspaceOperation {
     CreateFile {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     CreateDir {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     Write {
         path: String,
@@ -247,6 +294,8 @@ pub enum WorkspaceOperation {
     Chmod {
         path: String,
         readonly: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<u32>,
     },
     Fsync {
         path: String,
@@ -314,14 +363,42 @@ impl WorkspaceOperationRecorder {
         &self,
         path: impl Into<String>,
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        self.record(WorkspaceOperation::CreateFile { path: path.into() })
+        self.record(WorkspaceOperation::CreateFile {
+            path: path.into(),
+            mode: None,
+        })
+    }
+
+    pub fn record_create_file_with_mode(
+        &self,
+        path: impl Into<String>,
+        mode: u32,
+    ) -> anyhow::Result<WorkspaceOperationEvent> {
+        self.record(WorkspaceOperation::CreateFile {
+            path: path.into(),
+            mode: Some(chmod_mode(mode)),
+        })
     }
 
     pub fn record_create_dir(
         &self,
         path: impl Into<String>,
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        self.record(WorkspaceOperation::CreateDir { path: path.into() })
+        self.record(WorkspaceOperation::CreateDir {
+            path: path.into(),
+            mode: None,
+        })
+    }
+
+    pub fn record_create_dir_with_mode(
+        &self,
+        path: impl Into<String>,
+        mode: u32,
+    ) -> anyhow::Result<WorkspaceOperationEvent> {
+        self.record(WorkspaceOperation::CreateDir {
+            path: path.into(),
+            mode: Some(chmod_mode(mode)),
+        })
     }
 
     pub fn record_write(
@@ -371,11 +448,13 @@ impl WorkspaceOperationRecorder {
     pub fn record_chmod(
         &self,
         path: impl Into<String>,
-        readonly: bool,
+        mode: u32,
     ) -> anyhow::Result<WorkspaceOperationEvent> {
+        let mode = chmod_mode(mode);
         self.record(WorkspaceOperation::Chmod {
             path: path.into(),
-            readonly,
+            readonly: mode & 0o222 == 0,
+            mode: Some(mode),
         })
     }
 
@@ -393,8 +472,15 @@ impl WorkspaceOperationRecorder {
             Some(self.run_id),
             false,
         )?;
-        let operation_count = self.events()?.len();
-        let mut journal_path = self.store.operation_journal_path(&self.run_id.to_string());
+        let run_id = self.run_id.to_string();
+        let mut journal_path = self.store.operation_journal_path(&run_id);
+        let operation_count = if path_exists_no_follow(&journal_path)?
+            || path_exists_no_follow(&self.store.compacted_operation_journal_path(&run_id))?
+        {
+            self.events()?.len()
+        } else {
+            0
+        };
         if commit {
             let report = self
                 .store
@@ -497,25 +583,127 @@ impl WorkspaceTransaction {
 pub struct WorkspaceStore {
     root: PathBuf,
     store: PathBuf,
+    lock: Option<WorkspaceLock>,
+}
+
+struct WorkspaceLock {
+    file: File,
+}
+
+impl WorkspaceLock {
+    fn acquire(store: &Path) -> anyhow::Result<Self> {
+        let path = store.join(LOCK_FILE);
+        ensure_lock_file_installable(&path)?;
+        let file = open_lock_file(&path)
+            .with_context(|| format!("failed to open workspace lock {}", path.display()))?;
+        file.try_lock_exclusive().with_context(|| {
+            format!(
+                "workspace is already locked by another shadox process: {}",
+                path.display()
+            )
+        })?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn ensure_lock_file_installable(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(anyhow::anyhow!(
+            "workspace metadata lock is not a regular file: {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Err(anyhow::anyhow!(
+            "workspace metadata lock parent is not a directory: {}",
+            path.display()
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournalKind {
+    Run,
+    Operation,
+}
+
+enum ObjectReadError {
+    Missing,
+    NotFile,
+    Io(anyhow::Error),
 }
 
 impl WorkspaceStore {
     pub fn open(root: impl AsRef<Path>) -> anyhow::Result<Self> {
         let root = normalize_root(root.as_ref())?;
         let store = root.join(STORE_DIR);
-        fs::create_dir_all(store.join(OBJECT_DIR))?;
-        fs::create_dir_all(store.join(CHECKPOINT_DIR))?;
-        fs::create_dir_all(store.join(JOURNAL_DIR))?;
-        fs::create_dir_all(store.join(JOURNAL_DIR).join(COMPACTED_DIR))?;
-        fs::create_dir_all(store.join(OPERATION_JOURNAL_DIR))?;
-        fs::create_dir_all(store.join(OPERATION_JOURNAL_DIR).join(COMPACTED_DIR))?;
-        fs::create_dir_all(store.join(RESTORE_DIR))?;
-        fs::create_dir_all(store.join(REF_DIR))?;
-        Ok(Self { root, store })
+        ensure_metadata_store_directories(&root, &store)?;
+        let lock = Some(WorkspaceLock::acquire(&store)?);
+        Ok(Self { root, store, lock })
+    }
+
+    pub fn open_read_only(root: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let root = normalize_existing_root(root.as_ref())?;
+        let store = root.join(STORE_DIR);
+        validate_metadata_store_root(&root, &store)?;
+        Ok(Self {
+            root,
+            store,
+            lock: None,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    fn ensure_mutable(&self) -> anyhow::Result<()> {
+        if self.lock.is_some() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "workspace store was opened read-only; reopen with WorkspaceStore::open for mutating operations"
+            ))
+        }
+    }
+
+    pub fn init_report(&self) -> anyhow::Result<WorkspaceInitReport> {
+        Ok(WorkspaceInitReport {
+            schema_version: SCHEMA_VERSION,
+            kind: "shadox.fs_init".to_string(),
+            initialized: true,
+            head: self.head()?,
+        })
     }
 
     pub fn create_checkpoint(
@@ -524,6 +712,7 @@ impl WorkspaceStore {
         source_run_id: Option<Uuid>,
         update_head: bool,
     ) -> anyhow::Result<WorkspaceCheckpoint> {
+        self.ensure_mutable()?;
         let checkpoint_id = new_checkpoint_id();
         let parent = self.head()?;
         let entries = self.snapshot_entries()?;
@@ -543,12 +732,28 @@ impl WorkspaceStore {
         Ok(checkpoint)
     }
 
+    pub fn create_checkpoint_with_commit_report(
+        &self,
+        message: Option<String>,
+        source_run_id: Option<Uuid>,
+    ) -> anyhow::Result<WorkspaceCheckpointCreateReport> {
+        let commit_after_create = source_run_id.is_some();
+        let checkpoint = self.create_checkpoint(message, source_run_id, !commit_after_create)?;
+        let commit = commit_after_create
+            .then(|| self.commit_with_report(&checkpoint.checkpoint_id))
+            .transpose()?;
+        Ok(WorkspaceCheckpointCreateReport { checkpoint, commit })
+    }
+
     pub fn load_checkpoint(&self, checkpoint_id: &str) -> anyhow::Result<WorkspaceCheckpoint> {
+        validate_store_file_stem("checkpoint id", checkpoint_id)?;
         let path = self.checkpoint_path(checkpoint_id);
-        let text = fs::read_to_string(&path)
+        let text = read_regular_file_to_string(&path)
             .map_err(|err| anyhow::anyhow!("failed to read checkpoint {checkpoint_id}: {err}"))?;
         let checkpoint = serde_json::from_str(&text)
             .map_err(|err| anyhow::anyhow!("failed to parse checkpoint {checkpoint_id}: {err}"))?;
+        validate_checkpoint(&checkpoint)?;
+        validate_checkpoint_file_id(checkpoint_id, &checkpoint)?;
         Ok(checkpoint)
     }
 
@@ -559,25 +764,24 @@ impl WorkspaceStore {
     }
 
     pub fn rollback(&self, checkpoint_id: &str) -> anyhow::Result<WorkspaceRollbackReport> {
+        self.ensure_mutable()?;
         let checkpoint = self.load_checkpoint(checkpoint_id)?;
-        let current = self.snapshot_entries_without_objects()?;
+        self.validate_checkpoint_objects(&checkpoint)?;
+        self.ensure_head_ref_installable()?;
+        let current_paths = self.snapshot_existing_paths()?;
         let target_paths = checkpoint.entries.keys().cloned().collect::<BTreeSet<_>>();
         let mut removed_paths = 0;
 
-        let mut removable = current
-            .keys()
-            .filter(|path| !target_paths.contains(*path))
-            .cloned()
+        let mut removable = current_paths
+            .into_iter()
+            .filter(|path| !target_paths.contains(path))
             .collect::<Vec<_>>();
         removable.sort_by_key(|path| std::cmp::Reverse(path_depth(path)));
         for relative in removable {
             let path = self.root.join(relative_path(&relative));
-            if path.is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else if path.exists() {
-                fs::remove_file(&path)?;
+            if remove_workspace_path(&path)? {
+                removed_paths += 1;
             }
-            removed_paths += 1;
         }
 
         let mut dirs = checkpoint
@@ -589,27 +793,28 @@ impl WorkspaceStore {
             .collect::<Vec<_>>();
         dirs.sort_by_key(|path| path_depth(path));
         for relative in &dirs {
-            fs::create_dir_all(self.root.join(relative_path(relative)))?;
+            let destination = checked_restore_target_path(&self.root, relative)?;
+            remove_non_dir_restore_target(&destination)?;
+            create_dir_all_with_default_permissions(&destination)?;
         }
 
         let mut restored_files = 0;
         for (relative, entry) in &checkpoint.entries {
             let WorkspaceEntry::File {
-                object, readonly, ..
+                size,
+                object,
+                readonly,
+                ..
             } = entry
             else {
                 continue;
             };
-            let destination = self.root.join(relative_path(relative));
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(self.object_path(object), &destination)?;
-            let mut permissions = fs::metadata(&destination)?.permissions();
-            permissions.set_readonly(*readonly);
-            fs::set_permissions(&destination, permissions)?;
+            let destination = checked_restore_target_path(&self.root, relative)?;
+            self.restore_object_to_path(object, *size, *readonly, &destination)?;
             restored_files += 1;
         }
+
+        self.write_head_ref(checkpoint_id)?;
 
         Ok(WorkspaceRollbackReport {
             checkpoint_id: checkpoint_id.to_string(),
@@ -625,24 +830,29 @@ impl WorkspaceStore {
         destination: impl AsRef<Path>,
         force: bool,
     ) -> anyhow::Result<WorkspaceMaterializeReport> {
+        self.materialize_with_destination_policy(checkpoint_id, destination, force, true)
+    }
+
+    fn materialize_with_destination_policy(
+        &self,
+        checkpoint_id: &str,
+        destination: impl AsRef<Path>,
+        force: bool,
+        protect_destination: bool,
+    ) -> anyhow::Result<WorkspaceMaterializeReport> {
         let checkpoint = self.load_checkpoint(checkpoint_id)?;
-        let destination = destination.as_ref();
-        if destination.exists() {
-            if !force && destination.read_dir()?.next().is_some() {
-                return Err(anyhow::anyhow!(
-                    "destination is not empty; pass --force to replace it"
-                ));
-            }
-            if force {
-                fs::remove_dir_all(destination)?;
-            }
-        }
-        fs::create_dir_all(destination)?;
+        self.validate_checkpoint_objects(&checkpoint)?;
+        let destination = if protect_destination {
+            self.validate_external_destination(destination.as_ref())?
+        } else {
+            destination.as_ref().to_path_buf()
+        };
+        prepare_destination_dir(&destination, force)?;
         let (restored_files, restored_dirs) =
-            self.write_checkpoint_to_root(&checkpoint, destination)?;
+            self.write_checkpoint_to_root(&checkpoint, &destination)?;
         Ok(WorkspaceMaterializeReport {
             checkpoint_id: checkpoint_id.to_string(),
-            destination: fs::canonicalize(destination)?,
+            destination: fs::canonicalize(&destination)?,
             restored_files,
             restored_dirs,
         })
@@ -696,7 +906,7 @@ impl WorkspaceStore {
 
         for event in events {
             if !journal_event_within_limit(&event, until_seq, until_ts) {
-                continue;
+                break;
             }
             apply_journal_event(&mut entries, &event)?;
             applied_events += 1;
@@ -706,9 +916,7 @@ impl WorkspaceStore {
             checkpoint_id: format!(
                 "{}_replay_{}",
                 base.checkpoint_id,
-                until_seq
-                    .map(|seq| seq.to_string())
-                    .unwrap_or_else(|| "all".to_string())
+                replay_checkpoint_suffix(until_seq, until_ts)
             ),
             parent: Some(base.checkpoint_id.clone()),
             created_at: epoch_millis(),
@@ -717,21 +925,12 @@ impl WorkspaceStore {
             root: self.root.clone(),
             entries,
         };
+        self.validate_checkpoint_objects(&replay)?;
 
-        let destination = destination.as_ref();
-        if destination.exists() {
-            if !force && destination.read_dir()?.next().is_some() {
-                return Err(anyhow::anyhow!(
-                    "destination is not empty; pass --force to replace it"
-                ));
-            }
-            if force {
-                fs::remove_dir_all(destination)?;
-            }
-        }
-        fs::create_dir_all(destination)?;
+        let destination = self.validate_external_destination(destination.as_ref())?;
+        prepare_destination_dir(&destination, force)?;
         let (restored_files, restored_dirs) =
-            self.write_checkpoint_to_root(&replay, destination)?;
+            self.write_checkpoint_to_root(&replay, &destination)?;
 
         Ok(WorkspaceReplayReport {
             run_id: run_id.to_string(),
@@ -739,7 +938,7 @@ impl WorkspaceStore {
             until_seq,
             until_ts,
             applied_events,
-            destination: fs::canonicalize(destination)?,
+            destination: fs::canonicalize(&destination)?,
             restored_files,
             restored_dirs,
         })
@@ -751,19 +950,29 @@ impl WorkspaceStore {
         base_checkpoint: impl Into<String>,
         op: WorkspaceOperation,
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        validate_operation(&op)?;
+        self.ensure_mutable()?;
         let base_checkpoint = base_checkpoint.into();
+        let (path, existing) =
+            self.prepare_operation_event_append(run_id, &base_checkpoint, &op)?;
+        self.write_prepared_operation_event(path, existing, run_id, base_checkpoint, op)
+    }
+
+    fn prepare_operation_event_append(
+        &self,
+        run_id: Uuid,
+        base_checkpoint: &str,
+        op: &WorkspaceOperation,
+    ) -> anyhow::Result<(PathBuf, Vec<WorkspaceOperationEvent>)> {
+        self.load_checkpoint(base_checkpoint)?;
+        validate_operation(op)?;
         let run_id_string = run_id.to_string();
-        if self
-            .compacted_operation_journal_path(&run_id_string)
-            .exists()
-        {
+        if path_exists_no_follow(&self.compacted_operation_journal_path(&run_id_string))? {
             return Err(anyhow::anyhow!(
                 "operation journal {run_id} is compacted and cannot be appended"
             ));
         }
         let path = self.operation_journal_path(&run_id_string);
-        let existing = if path.exists() {
+        let existing = if path_exists_no_follow(&path)? {
             self.read_operation_journal(&run_id_string)?
         } else {
             Vec::new()
@@ -781,6 +990,17 @@ impl WorkspaceStore {
                 ));
             }
         };
+        Ok((path, existing))
+    }
+
+    fn write_prepared_operation_event(
+        &self,
+        path: PathBuf,
+        existing: Vec<WorkspaceOperationEvent>,
+        run_id: Uuid,
+        base_checkpoint: String,
+        op: WorkspaceOperation,
+    ) -> anyhow::Result<WorkspaceOperationEvent> {
         let seq = existing.len() + 1;
         let event = WorkspaceOperationEvent {
             schema_version: FS_OPERATION_JOURNAL_SCHEMA_VERSION,
@@ -790,9 +1010,9 @@ impl WorkspaceStore {
             base_checkpoint,
             op,
         };
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        serde_json::to_writer(&mut file, &event)?;
-        file.write_all(b"\n")?;
+        let mut events = existing;
+        events.push(event.clone());
+        write_operation_journal_file(&path, &events)?;
         Ok(event)
     }
 
@@ -804,17 +1024,20 @@ impl WorkspaceStore {
         offset: u64,
         bytes: &[u8],
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        let object = self.store_bytes(bytes)?;
-        self.append_operation_event(
-            run_id,
-            base_checkpoint,
-            WorkspaceOperation::Write {
-                path: path.into(),
-                offset,
-                object,
-                len: bytes.len() as u64,
-            },
-        )
+        self.ensure_mutable()?;
+        let base_checkpoint = base_checkpoint.into();
+        let path = path.into();
+        let object = content_id(bytes);
+        let op = WorkspaceOperation::Write {
+            path,
+            offset,
+            object,
+            len: bytes.len() as u64,
+        };
+        let (journal_path, existing) =
+            self.prepare_operation_event_append(run_id, &base_checkpoint, &op)?;
+        self.store_bytes(bytes)?;
+        self.write_prepared_operation_event(journal_path, existing, run_id, base_checkpoint, op)
     }
 
     pub fn list_operation_journal(
@@ -832,6 +1055,25 @@ impl WorkspaceStore {
         destination: impl AsRef<Path>,
         force: bool,
     ) -> anyhow::Result<WorkspaceOperationReplayReport> {
+        self.replay_operation_journal_with_destination_policy(
+            run_id,
+            until_seq,
+            until_ts,
+            destination,
+            force,
+            true,
+        )
+    }
+
+    fn replay_operation_journal_with_destination_policy(
+        &self,
+        run_id: &str,
+        until_seq: Option<usize>,
+        until_ts: Option<u128>,
+        destination: impl AsRef<Path>,
+        force: bool,
+        protect_destination: bool,
+    ) -> anyhow::Result<WorkspaceOperationReplayReport> {
         let events = self.read_operation_journal(run_id)?;
         let Some(first) = events.first() else {
             return Err(anyhow::anyhow!(
@@ -839,12 +1081,17 @@ impl WorkspaceStore {
             ));
         };
         let base_checkpoint = first.base_checkpoint.clone();
-        let materialized = self.materialize(&base_checkpoint, destination, force)?;
+        let materialized = self.materialize_with_destination_policy(
+            &base_checkpoint,
+            destination,
+            force,
+            protect_destination,
+        )?;
         let mut applied_events = 0;
 
         for event in events {
             if !operation_event_within_limit(&event, until_seq, until_ts) {
-                continue;
+                break;
             }
             apply_operation_event(self, &materialized.destination, &event)?;
             applied_events += 1;
@@ -868,16 +1115,24 @@ impl WorkspaceStore {
         until_seq: Option<usize>,
         until_ts: Option<u128>,
     ) -> anyhow::Result<WorkspaceOperationReplayReport> {
+        self.ensure_mutable()?;
         let temp = self
             .store
             .join(RESTORE_DIR)
             .join(format!("restore_{}", Uuid::new_v4().simple()));
-        let mut report =
-            self.replay_operation_journal(run_id, until_seq, until_ts, &temp, false)?;
-        replace_workspace_from_dir(self, &temp)?;
-        fs::remove_dir_all(&temp)?;
-        report.destination = self.root.clone();
-        Ok(report)
+        let result = (|| -> anyhow::Result<WorkspaceOperationReplayReport> {
+            let mut report = self.replay_operation_journal_with_destination_policy(
+                run_id, until_seq, until_ts, &temp, false, false,
+            )?;
+            replace_workspace_from_dir(self, &temp)?;
+            fs::remove_dir_all(&temp)?;
+            report.destination = self.root.clone();
+            Ok(report)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temp);
+        }
+        result
     }
 
     pub fn commit(&self, checkpoint_id: &str) -> anyhow::Result<()> {
@@ -885,15 +1140,18 @@ impl WorkspaceStore {
     }
 
     pub fn commit_with_report(&self, checkpoint_id: &str) -> anyhow::Result<WorkspaceCommitReport> {
+        self.ensure_mutable()?;
+        validate_store_file_stem("checkpoint id", checkpoint_id)?;
         let path = self.checkpoint_path(checkpoint_id);
-        if !path.exists() {
+        if !path_exists_no_follow(&path)? {
             return Err(anyhow::anyhow!("unknown checkpoint: {checkpoint_id}"));
         }
         let checkpoint = self.load_checkpoint(checkpoint_id)?;
-        fs::write(self.head_path(), format!("{checkpoint_id}\n"))?;
         let mut compacted_journals = 0;
         let mut journal_path = None;
         let mut operation_journal_path = None;
+
+        self.ensure_head_ref_installable()?;
 
         if let Some(run_id) = checkpoint.source_run_id {
             let report = self.compact_run_journals(run_id)?;
@@ -901,6 +1159,8 @@ impl WorkspaceStore {
             journal_path = report.journal_path;
             operation_journal_path = report.operation_journal_path;
         }
+
+        self.write_head_ref(checkpoint_id)?;
 
         Ok(WorkspaceCommitReport {
             checkpoint_id: checkpoint_id.to_string(),
@@ -913,6 +1173,18 @@ impl WorkspaceStore {
 
     pub fn compact_run_journals(&self, run_id: Uuid) -> anyhow::Result<WorkspaceCommitReport> {
         let run_id_string = run_id.to_string();
+        self.validate_journal_for_compaction(
+            &run_id_string,
+            self.journal_path(&run_id_string),
+            self.compacted_journal_path(&run_id_string),
+            JournalKind::Run,
+        )?;
+        self.validate_journal_for_compaction(
+            &run_id_string,
+            self.operation_journal_path(&run_id_string),
+            self.compacted_operation_journal_path(&run_id_string),
+            JournalKind::Operation,
+        )?;
         let journal_path = self.compact_journal_file(
             self.journal_path(&run_id_string),
             self.compacted_journal_path(&run_id_string),
@@ -934,22 +1206,36 @@ impl WorkspaceStore {
 
     pub fn head(&self) -> anyhow::Result<Option<String>> {
         let path = self.head_path();
-        if !path.exists() {
+        let Some(text) = read_optional_regular_file_to_string(&path)? else {
+            return Ok(None);
+        };
+        let value = text.trim().to_string();
+        if value.is_empty() {
             return Ok(None);
         }
-        let value = fs::read_to_string(path)?.trim().to_string();
-        Ok((!value.is_empty()).then_some(value))
+        validate_store_file_stem("head checkpoint id", &value)?;
+        Ok(Some(value))
     }
 
     pub fn list_checkpoints(&self) -> anyhow::Result<Vec<WorkspaceCheckpointSummary>> {
         let mut checkpoints = Vec::new();
-        for entry in fs::read_dir(self.store.join(CHECKPOINT_DIR))? {
+        let checkpoint_dir = self.store.join(CHECKPOINT_DIR);
+        let entries = match fs::read_dir(&checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(checkpoints),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            let text = fs::read_to_string(entry.path())?;
+            let path = entry.path();
+            let expected = checkpoint_file_stem(&path)?;
+            let text = read_regular_file_to_string(&path)?;
             let checkpoint = serde_json::from_str::<WorkspaceCheckpoint>(&text)?;
+            validate_checkpoint(&checkpoint)?;
+            validate_checkpoint_file_id(expected, &checkpoint)?;
             checkpoints.push(checkpoint.summary());
         }
         checkpoints.sort_by_key(|checkpoint| checkpoint.created_at);
@@ -961,38 +1247,48 @@ impl WorkspaceStore {
     }
 
     pub fn verify(&self) -> anyhow::Result<WorkspaceVerifyReport> {
-        let checkpoints = self.load_all_checkpoints()?;
+        let (checkpoints, mut invalid_checkpoints) = self.load_checkpoints_for_verify()?;
+        let invalid_refs = self.invalid_refs_for_verify(&checkpoints);
+        let invalid_journals = self.invalid_journals_for_verify(&checkpoints)?;
         let referenced = referenced_objects(&checkpoints);
         let mut missing_objects = Vec::new();
         let mut corrupt_objects = Vec::new();
 
+        invalid_checkpoints.extend(checkpoint_parent_mismatches_for_verify(&checkpoints));
+        for checkpoint in &checkpoints {
+            invalid_checkpoints.extend(self.checkpoint_size_mismatches_for_verify(checkpoint)?);
+        }
+
         for object in &referenced {
-            let path = self.object_path(object);
-            if !path.exists() {
-                missing_objects.push(object.clone());
-                continue;
-            }
-            let actual = file_fingerprint(&path)?;
-            if actual != *object {
-                corrupt_objects.push(object.clone());
+            match self.read_regular_object_bytes(object) {
+                Ok(payload) if content_id(&payload) == *object => {}
+                Ok(_) => corrupt_objects.push(object.clone()),
+                Err(ObjectReadError::Missing) => missing_objects.push(object.clone()),
+                Err(ObjectReadError::NotFile) => corrupt_objects.push(object.clone()),
+                Err(ObjectReadError::Io(err)) => return Err(err),
             }
         }
 
-        let object_count = fs::read_dir(self.store.join(OBJECT_DIR))?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_file())
-            .count();
+        let object_count = self.valid_object_count()?;
 
         Ok(WorkspaceVerifyReport {
-            ok: missing_objects.is_empty() && corrupt_objects.is_empty(),
+            ok: invalid_checkpoints.is_empty()
+                && invalid_refs.is_empty()
+                && invalid_journals.is_empty()
+                && missing_objects.is_empty()
+                && corrupt_objects.is_empty(),
             checkpoint_count: checkpoints.len(),
             object_count,
+            invalid_checkpoints,
+            invalid_refs,
+            invalid_journals,
             missing_objects,
             corrupt_objects,
         })
     }
 
     pub fn gc(&self) -> anyhow::Result<WorkspaceGcReport> {
+        self.ensure_mutable()?;
         let checkpoints = self.load_all_checkpoints()?;
         let referenced = referenced_objects(&checkpoints);
         let mut removed_objects = 0;
@@ -1001,16 +1297,20 @@ impl WorkspaceStore {
         for entry in fs::read_dir(self.store.join(OBJECT_DIR))? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
+            if validate_content_id(name).is_err() {
+                continue;
+            }
             if referenced.contains(name) {
                 continue;
             }
-            let len = fs::metadata(&path)?.len();
+            let len = metadata.len();
             fs::remove_file(path)?;
             removed_objects += 1;
             removed_bytes += len;
@@ -1095,6 +1395,12 @@ impl WorkspaceStore {
         Ok(entries)
     }
 
+    fn snapshot_existing_paths(&self) -> anyhow::Result<Vec<String>> {
+        let mut paths = Vec::new();
+        self.walk_existing_paths(&self.root, &mut paths)?;
+        Ok(paths)
+    }
+
     fn walk_entries(
         &self,
         dir: &Path,
@@ -1130,6 +1436,28 @@ impl WorkspaceStore {
                         readonly: metadata.permissions().readonly(),
                     },
                 );
+            } else {
+                return Err(anyhow::anyhow!(
+                    "unsupported workspace file type: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_existing_paths(&self, dir: &Path, paths: &mut Vec<String>) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = relative_string(&self.root, &path)?;
+            if should_ignore(&relative) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            paths.push(relative);
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                self.walk_existing_paths(&path, paths)?;
             }
         }
         Ok(())
@@ -1145,19 +1473,306 @@ impl WorkspaceStore {
     fn store_bytes(&self, bytes: &[u8]) -> anyhow::Result<String> {
         let object = content_id(bytes);
         let object_path = self.object_path(&object);
-        if !object_path.exists() {
-            let mut output = File::create(object_path)?;
-            output.write_all(bytes)?;
+        match self.read_regular_object_bytes(&object) {
+            Ok(existing) => {
+                if content_id(&existing) == object {
+                    return Ok(object);
+                }
+            }
+            Err(ObjectReadError::Missing) => {}
+            Err(ObjectReadError::NotFile) => {
+                remove_workspace_path(&object_path)?;
+            }
+            Err(ObjectReadError::Io(err)) => {
+                return Err(anyhow::anyhow!("failed to read object {object}: {err}"));
+            }
         }
+        atomic_write(&object_path, bytes)?;
         Ok(object)
+    }
+
+    fn restore_object_to_path(
+        &self,
+        object: &str,
+        size: u64,
+        readonly: bool,
+        destination: &Path,
+    ) -> anyhow::Result<()> {
+        let payload = self.read_object_payload(object, size)?;
+        remove_non_file_restore_target(destination)?;
+        atomic_write(destination, &payload)?;
+        let mut permissions = fs::metadata(destination)?.permissions();
+        permissions.set_readonly(readonly);
+        fs::set_permissions(destination, permissions)?;
+        Ok(())
+    }
+
+    fn read_object_payload(&self, object: &str, expected_len: u64) -> anyhow::Result<Vec<u8>> {
+        validate_content_id(object)?;
+        let payload = self
+            .read_regular_object_bytes(object)
+            .map_err(|err| match err {
+                ObjectReadError::Missing => {
+                    anyhow::anyhow!("failed to read object {object}: not found")
+                }
+                ObjectReadError::NotFile => {
+                    anyhow::anyhow!("corrupt object content: {object} is not a regular file")
+                }
+                ObjectReadError::Io(err) => {
+                    anyhow::anyhow!("failed to read object {object}: {err}")
+                }
+            })?;
+        if content_id(&payload) != object {
+            return Err(anyhow::anyhow!("corrupt object content: {object}"));
+        }
+        if payload.len() as u64 != expected_len {
+            return Err(anyhow::anyhow!(
+                "object {object} size mismatch: expected {}, found {}",
+                expected_len,
+                payload.len()
+            ));
+        }
+        Ok(payload)
+    }
+
+    fn read_regular_object_bytes(&self, object: &str) -> Result<Vec<u8>, ObjectReadError> {
+        let path = self.object_path(object);
+        let metadata = fs::symlink_metadata(&path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ObjectReadError::Missing
+            } else {
+                ObjectReadError::Io(err.into())
+            }
+        })?;
+        if !metadata.is_file() {
+            return Err(ObjectReadError::NotFile);
+        }
+        fs::read(path).map_err(|err| ObjectReadError::Io(err.into()))
+    }
+
+    fn validate_checkpoint_objects(&self, checkpoint: &WorkspaceCheckpoint) -> anyhow::Result<()> {
+        for entry in checkpoint.entries.values() {
+            if let WorkspaceEntry::File { size, object, .. } = entry {
+                self.read_object_payload(object, *size)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn invalid_refs_for_verify(&self, checkpoints: &[WorkspaceCheckpoint]) -> Vec<String> {
+        let head_path = self.head_path();
+        let text = match read_optional_regular_file_to_string(&head_path) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Vec::new(),
+            Err(err) => return vec![format!("head: failed to read ref: {err}")],
+        };
+        let head = text.trim();
+        if head.is_empty() {
+            return Vec::new();
+        }
+        if let Err(err) = validate_store_file_stem("head checkpoint id", head) {
+            return vec![format!("head: {err}")];
+        }
+        if !checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.checkpoint_id == head)
+        {
+            return vec![format!("head: missing checkpoint {head}")];
+        }
+        Vec::new()
+    }
+
+    fn invalid_journals_for_verify(
+        &self,
+        checkpoints: &[WorkspaceCheckpoint],
+    ) -> anyhow::Result<Vec<String>> {
+        let checkpoint_ids = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.checkpoint_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let mut invalid = Vec::new();
+        invalid.extend(self.journal_conflicts_for_verify(JOURNAL_DIR)?);
+        invalid.extend(self.journal_conflicts_for_verify(OPERATION_JOURNAL_DIR)?);
+        for path in self.journal_files_for_verify(JOURNAL_DIR)? {
+            invalid.extend(self.run_journal_errors_for_verify(&path, &checkpoint_ids)?);
+        }
+        for path in self.journal_files_for_verify(OPERATION_JOURNAL_DIR)? {
+            invalid.extend(self.operation_journal_errors_for_verify(&path, &checkpoint_ids)?);
+        }
+        Ok(invalid)
+    }
+
+    fn journal_files_for_verify(&self, dir_name: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for dir in [
+            self.store.join(dir_name),
+            self.store.join(dir_name).join(COMPACTED_DIR),
+        ] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn journal_conflicts_for_verify(&self, dir_name: &str) -> anyhow::Result<Vec<String>> {
+        let active_dir = self.store.join(dir_name);
+        let compacted_dir = active_dir.join(COMPACTED_DIR);
+        let mut invalid = Vec::new();
+        let entries = match fs::read_dir(&active_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(invalid),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let active = entry.path();
+            if active.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let compacted = compacted_dir.join(entry.file_name());
+            if !path_exists_no_follow(&compacted)? {
+                continue;
+            }
+            let active_bytes = match read_regular_file_bytes(&active) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    invalid.push(format!("{}: {err}", self.store_relative_label(&active)));
+                    continue;
+                }
+            };
+            let compacted_bytes = match read_regular_file_bytes(&compacted) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    invalid.push(format!("{}: {err}", self.store_relative_label(&compacted)));
+                    continue;
+                }
+            };
+            if active_bytes != compacted_bytes {
+                invalid.push(format!(
+                    "{} and {} conflict",
+                    self.store_relative_label(&active),
+                    self.store_relative_label(&compacted)
+                ));
+            }
+        }
+        Ok(invalid)
+    }
+
+    fn run_journal_errors_for_verify(
+        &self,
+        path: &Path,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let label = self.store_relative_label(path);
+        let run_id = match journal_file_stem(path) {
+            Ok(run_id) => run_id.to_string(),
+            Err(err) => return Ok(vec![format!("{label}: {err}")]),
+        };
+        if let Err(err) = validate_store_file_stem("journal run id", &run_id) {
+            return Ok(vec![format!("{label}: {err}")]);
+        }
+        let events = match self.read_journal_path(&run_id, path) {
+            Ok(events) => events,
+            Err(err) => return Ok(vec![format!("{label}: {err}")]),
+        };
+        let mut invalid = Vec::new();
+        for event in events {
+            if !checkpoint_ids.contains(event.base_checkpoint.as_str()) {
+                invalid.push(format!(
+                    "{label}: missing base checkpoint {} at seq {}",
+                    event.base_checkpoint, event.seq
+                ));
+            }
+            if !checkpoint_ids.contains(event.target_checkpoint.as_str()) {
+                invalid.push(format!(
+                    "{label}: missing target checkpoint {} at seq {}",
+                    event.target_checkpoint, event.seq
+                ));
+            }
+        }
+        Ok(invalid)
+    }
+
+    fn operation_journal_errors_for_verify(
+        &self,
+        path: &Path,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let label = self.store_relative_label(path);
+        let run_id = match journal_file_stem(path) {
+            Ok(run_id) => run_id.to_string(),
+            Err(err) => return Ok(vec![format!("{label}: {err}")]),
+        };
+        if let Err(err) = validate_store_file_stem("operation journal run id", &run_id) {
+            return Ok(vec![format!("{label}: {err}")]);
+        }
+        let events = match self.read_operation_journal_path(&run_id, path) {
+            Ok(events) => events,
+            Err(err) => return Ok(vec![format!("{label}: {err}")]),
+        };
+        let mut invalid = Vec::new();
+        for event in events {
+            if !checkpoint_ids.contains(event.base_checkpoint.as_str()) {
+                invalid.push(format!(
+                    "{label}: missing base checkpoint {} at seq {}",
+                    event.base_checkpoint, event.seq
+                ));
+            }
+            if let WorkspaceOperation::Write { object, len, .. } = &event.op
+                && let Err(err) = self.read_object_payload(object, *len)
+            {
+                invalid.push(format!(
+                    "{label}: invalid write object {object} at seq {}: {err}",
+                    event.seq
+                ));
+            }
+        }
+        Ok(invalid)
+    }
+
+    fn checkpoint_size_mismatches_for_verify(
+        &self,
+        checkpoint: &WorkspaceCheckpoint,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut mismatches = Vec::new();
+        for (relative, entry) in &checkpoint.entries {
+            let WorkspaceEntry::File { size, object, .. } = entry else {
+                continue;
+            };
+            match self.read_regular_object_bytes(object) {
+                Ok(payload) if content_id(&payload) == *object => {
+                    if payload.len() as u64 != *size {
+                        mismatches.push(format!(
+                            "{}: file {relative} size mismatch for object {object}: expected {}, found {}",
+                            checkpoint.checkpoint_id,
+                            size,
+                            payload.len()
+                        ));
+                    }
+                }
+                Ok(_) | Err(ObjectReadError::Missing | ObjectReadError::NotFile) => {}
+                Err(ObjectReadError::Io(err)) => return Err(err),
+            }
+        }
+        Ok(mismatches)
     }
 
     fn write_checkpoint(&self, checkpoint: &WorkspaceCheckpoint) -> anyhow::Result<()> {
         let path = self.checkpoint_path(&checkpoint.checkpoint_id);
-        let mut file = File::create(path)?;
-        file.write_all(serde_json::to_string_pretty(checkpoint)?.as_bytes())?;
-        file.write_all(b"\n")?;
-        Ok(())
+        let mut contents = serde_json::to_vec_pretty(checkpoint)?;
+        contents.push(b'\n');
+        atomic_write(&path, &contents)
     }
 
     fn write_checkpoint_to_root(
@@ -1174,25 +1789,24 @@ impl WorkspaceStore {
             .collect::<Vec<_>>();
         dirs.sort_by_key(|path| path_depth(path));
         for relative in &dirs {
-            fs::create_dir_all(root.join(relative_path(relative)))?;
+            let destination = checked_restore_target_path(root, relative)?;
+            remove_non_dir_restore_target(&destination)?;
+            create_dir_all_with_default_permissions(&destination)?;
         }
 
         let mut restored_files = 0;
         for (relative, entry) in &checkpoint.entries {
             let WorkspaceEntry::File {
-                object, readonly, ..
+                size,
+                object,
+                readonly,
+                ..
             } = entry
             else {
                 continue;
             };
-            let destination = root.join(relative_path(relative));
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(self.object_path(object), &destination)?;
-            let mut permissions = fs::metadata(&destination)?.permissions();
-            permissions.set_readonly(*readonly);
-            fs::set_permissions(&destination, permissions)?;
+            let destination = checked_restore_target_path(root, relative)?;
+            self.restore_object_to_path(object, *size, *readonly, &destination)?;
             restored_files += 1;
         }
 
@@ -1201,7 +1815,7 @@ impl WorkspaceStore {
 
     fn write_journal(&self, run_id: Uuid, diff: &WorkspaceDiff) -> anyhow::Result<PathBuf> {
         let path = self.journal_path(&run_id.to_string());
-        let mut file = File::create(&path)?;
+        let mut contents = Vec::new();
         for (index, change) in diff.changes.iter().enumerate() {
             let event = WorkspaceJournalEvent {
                 schema_version: FS_JOURNAL_SCHEMA_VERSION,
@@ -1229,9 +1843,10 @@ impl WorkspaceStore {
                 "before": event.before,
                 "after": event.after,
             });
-            serde_json::to_writer(&mut file, &event)?;
-            file.write_all(b"\n")?;
+            serde_json::to_writer(&mut contents, &event)?;
+            contents.write_all(b"\n")?;
         }
+        atomic_write(&path, &contents)?;
         Ok(path)
     }
 
@@ -1269,90 +1884,418 @@ impl WorkspaceStore {
             .join(format!("{run_id}.jsonl"))
     }
 
+    fn write_head_ref(&self, checkpoint_id: &str) -> anyhow::Result<()> {
+        validate_store_file_stem("checkpoint id", checkpoint_id)?;
+        let path = self.checkpoint_path(checkpoint_id);
+        if !path_exists_no_follow(&path)? {
+            return Err(anyhow::anyhow!("unknown checkpoint: {checkpoint_id}"));
+        }
+        self.load_checkpoint(checkpoint_id)?;
+        self.ensure_head_ref_installable()?;
+        atomic_write(&self.head_path(), format!("{checkpoint_id}\n").as_bytes())
+    }
+
+    fn ensure_head_ref_installable(&self) -> anyhow::Result<()> {
+        let path = self.head_path();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok(()),
+            Ok(_) => Err(anyhow::anyhow!(
+                "workspace metadata head ref is not a regular file: {}",
+                path.display()
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Err(anyhow::anyhow!(
+                "workspace metadata head ref parent is not a directory: {}",
+                path.display()
+            )),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn compact_journal_file(
         &self,
         active: PathBuf,
         compacted: PathBuf,
     ) -> anyhow::Result<Option<PathBuf>> {
-        if active.exists() {
+        if path_exists_no_follow(&active)? {
             if let Some(parent) = compacted.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if compacted.exists() {
-                fs::remove_file(&compacted)?;
+            if path_exists_no_follow(&compacted)? {
+                let active_bytes = read_regular_file_bytes(&active)?;
+                let compacted_bytes = read_regular_file_bytes(&compacted)?;
+                if active_bytes != compacted_bytes {
+                    return Err(anyhow::anyhow!(
+                        "active and compacted journal conflict: {} and {}",
+                        active.display(),
+                        compacted.display()
+                    ));
+                }
+                fs::remove_file(&active)?;
+                sync_parent_dir(&active)?;
+                return Ok(Some(compacted));
             }
-            fs::rename(active, &compacted)?;
+            fs::rename(&active, &compacted)?;
+            sync_parent_dir(&active)?;
+            sync_parent_dir(&compacted)?;
             Ok(Some(compacted))
-        } else if compacted.exists() {
+        } else if path_exists_no_follow(&compacted)? {
             Ok(Some(compacted))
         } else {
             Ok(None)
         }
     }
 
+    fn validate_journal_for_compaction(
+        &self,
+        run_id: &str,
+        active: PathBuf,
+        compacted: PathBuf,
+        kind: JournalKind,
+    ) -> anyhow::Result<()> {
+        match kind {
+            JournalKind::Run => {
+                if path_exists_no_follow(&active)? {
+                    self.read_journal_path(run_id, &active)?;
+                }
+                if path_exists_no_follow(&compacted)? {
+                    self.read_journal_path(run_id, &compacted)?;
+                }
+            }
+            JournalKind::Operation => {
+                if path_exists_no_follow(&active)? {
+                    self.read_operation_journal_path(run_id, &active)?;
+                }
+                if path_exists_no_follow(&compacted)? {
+                    self.read_operation_journal_path(run_id, &compacted)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn head_path(&self) -> PathBuf {
         self.store.join(REF_DIR).join(HEAD_REF)
     }
 
+    fn valid_object_count(&self) -> anyhow::Result<usize> {
+        let object_dir = self.store.join(OBJECT_DIR);
+        let entries = match fs::read_dir(&object_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                fs::symlink_metadata(entry.path()).is_ok_and(|metadata| metadata.is_file())
+            })
+            .filter(|entry| {
+                entry
+                    .path()
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| validate_content_id(name).is_ok())
+            })
+            .count())
+    }
+
     fn load_all_checkpoints(&self) -> anyhow::Result<Vec<WorkspaceCheckpoint>> {
         let mut checkpoints = Vec::new();
-        for entry in fs::read_dir(self.store.join(CHECKPOINT_DIR))? {
+        let checkpoint_dir = self.store.join(CHECKPOINT_DIR);
+        let entries = match fs::read_dir(&checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(checkpoints),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            let text = fs::read_to_string(entry.path())?;
-            checkpoints.push(serde_json::from_str::<WorkspaceCheckpoint>(&text)?);
+            let path = entry.path();
+            let expected = checkpoint_file_stem(&path)?;
+            let text = read_regular_file_to_string(&path)?;
+            let checkpoint = serde_json::from_str::<WorkspaceCheckpoint>(&text)?;
+            validate_checkpoint(&checkpoint)?;
+            validate_checkpoint_file_id(expected, &checkpoint)?;
+            checkpoints.push(checkpoint);
         }
         Ok(checkpoints)
+    }
+
+    fn load_checkpoints_for_verify(
+        &self,
+    ) -> anyhow::Result<(Vec<WorkspaceCheckpoint>, Vec<String>)> {
+        let mut checkpoints = Vec::new();
+        let mut invalid_checkpoints = Vec::new();
+        let checkpoint_dir = self.store.join(CHECKPOINT_DIR);
+        let entries = match fs::read_dir(&checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((checkpoints, invalid_checkpoints));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let label = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("<unknown>");
+            let expected = match checkpoint_file_stem(&path) {
+                Ok(expected) => expected.to_string(),
+                Err(err) => {
+                    invalid_checkpoints.push(format!("{label}: {err}"));
+                    continue;
+                }
+            };
+            let text = match read_regular_file_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    invalid_checkpoints.push(format!("{label}: failed to read checkpoint: {err}"));
+                    continue;
+                }
+            };
+            let checkpoint = match serde_json::from_str::<WorkspaceCheckpoint>(&text) {
+                Ok(checkpoint) => checkpoint,
+                Err(err) => {
+                    invalid_checkpoints.push(format!("{label}: failed to parse checkpoint: {err}"));
+                    continue;
+                }
+            };
+            if let Err(err) = validate_checkpoint(&checkpoint) {
+                invalid_checkpoints.push(format!("{}: {err}", checkpoint.checkpoint_id));
+                continue;
+            }
+            if let Err(err) = validate_checkpoint_file_id(&expected, &checkpoint) {
+                invalid_checkpoints.push(format!("{label}: {err}"));
+                continue;
+            }
+            checkpoints.push(checkpoint);
+        }
+        Ok((checkpoints, invalid_checkpoints))
     }
 
     fn read_journal(&self, run_id: &str) -> anyhow::Result<Vec<WorkspaceJournalEvent>> {
         let path = self
             .existing_journal_path(run_id)
             .map_err(|err| anyhow::anyhow!("failed to read journal {run_id}: {err}"))?;
-        let text = fs::read_to_string(&path)
+        self.read_journal_path(run_id, &path)
+    }
+
+    fn read_journal_path(
+        &self,
+        run_id: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<WorkspaceJournalEvent>> {
+        let text = read_regular_file_to_string(path)
             .map_err(|err| anyhow::anyhow!("failed to read journal {run_id}: {err}"))?;
-        text.lines()
+        let mut events = Vec::new();
+        let mut base_checkpoint = None::<String>;
+        let mut target_checkpoint = None::<String>;
+        let mut previous_ts = None::<u128>;
+        for (index, line) in text
+            .lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).map_err(Into::into))
-            .collect()
+            .enumerate()
+        {
+            let event = serde_json::from_str::<WorkspaceJournalEvent>(line).map_err(|err| {
+                anyhow::anyhow!("failed to parse journal {run_id} line {}: {err}", index + 1)
+            })?;
+            if event.run_id.to_string() != run_id {
+                return Err(anyhow::anyhow!(
+                    "journal {run_id} line {} run_id does not match file name: {}",
+                    index + 1,
+                    event.run_id
+                ));
+            }
+            let expected_seq = index + 1;
+            if event.seq != expected_seq {
+                return Err(anyhow::anyhow!(
+                    "journal {run_id} line {} expected seq {}, found {}",
+                    index + 1,
+                    expected_seq,
+                    event.seq
+                ));
+            }
+            validate_journal_event(&event).map_err(|err| {
+                anyhow::anyhow!("invalid journal {run_id} line {}: {err}", index + 1)
+            })?;
+            if let Some(previous) = previous_ts
+                && event.ts < previous
+            {
+                return Err(anyhow::anyhow!(
+                    "journal {run_id} line {} timestamp went backwards: previous {}, found {}",
+                    index + 1,
+                    previous,
+                    event.ts
+                ));
+            }
+            previous_ts = Some(event.ts);
+            match &base_checkpoint {
+                Some(expected) if expected != &event.base_checkpoint => {
+                    return Err(anyhow::anyhow!(
+                        "journal {run_id} line {} base checkpoint mismatch: expected {}, found {}",
+                        index + 1,
+                        expected,
+                        event.base_checkpoint
+                    ));
+                }
+                None => base_checkpoint = Some(event.base_checkpoint.clone()),
+                _ => {}
+            }
+            match &target_checkpoint {
+                Some(expected) if expected != &event.target_checkpoint => {
+                    return Err(anyhow::anyhow!(
+                        "journal {run_id} line {} target checkpoint mismatch: expected {}, found {}",
+                        index + 1,
+                        expected,
+                        event.target_checkpoint
+                    ));
+                }
+                None => target_checkpoint = Some(event.target_checkpoint.clone()),
+                _ => {}
+            }
+            events.push(event);
+        }
+        Ok(events)
     }
 
     fn read_operation_journal(&self, run_id: &str) -> anyhow::Result<Vec<WorkspaceOperationEvent>> {
         let path = self
             .existing_operation_journal_path(run_id)
             .map_err(|err| anyhow::anyhow!("failed to read operation journal {run_id}: {err}"))?;
-        let text = fs::read_to_string(&path)
+        self.read_operation_journal_path(run_id, &path)
+    }
+
+    fn read_operation_journal_path(
+        &self,
+        run_id: &str,
+        path: &Path,
+    ) -> anyhow::Result<Vec<WorkspaceOperationEvent>> {
+        let text = read_regular_file_to_string(path)
             .map_err(|err| anyhow::anyhow!("failed to read operation journal {run_id}: {err}"))?;
-        text.lines()
+        let mut events = Vec::new();
+        let mut base_checkpoint = None::<String>;
+        let mut previous_ts = None::<u128>;
+        for (index, line) in text
+            .lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str(line).map_err(Into::into))
-            .collect()
+            .enumerate()
+        {
+            let event = serde_json::from_str::<WorkspaceOperationEvent>(line).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to parse operation journal {run_id} line {}: {err}",
+                    index + 1
+                )
+            })?;
+            if event.run_id.to_string() != run_id {
+                return Err(anyhow::anyhow!(
+                    "operation journal {run_id} line {} run_id does not match file name: {}",
+                    index + 1,
+                    event.run_id
+                ));
+            }
+            let expected_seq = index + 1;
+            if event.seq != expected_seq {
+                return Err(anyhow::anyhow!(
+                    "operation journal {run_id} line {} expected seq {}, found {}",
+                    index + 1,
+                    expected_seq,
+                    event.seq
+                ));
+            }
+            validate_operation_event(&event).map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid operation journal {run_id} line {}: {err}",
+                    index + 1
+                )
+            })?;
+            if let Some(previous) = previous_ts
+                && event.ts < previous
+            {
+                return Err(anyhow::anyhow!(
+                    "operation journal {run_id} line {} timestamp went backwards: previous {}, found {}",
+                    index + 1,
+                    previous,
+                    event.ts
+                ));
+            }
+            previous_ts = Some(event.ts);
+            match &base_checkpoint {
+                Some(expected) if expected != &event.base_checkpoint => {
+                    return Err(anyhow::anyhow!(
+                        "operation journal {run_id} line {} base checkpoint mismatch: expected {}, found {}",
+                        index + 1,
+                        expected,
+                        event.base_checkpoint
+                    ));
+                }
+                None => base_checkpoint = Some(event.base_checkpoint.clone()),
+                _ => {}
+            }
+            events.push(event);
+        }
+        Ok(events)
     }
 
     fn existing_journal_path(&self, run_id: &str) -> anyhow::Result<PathBuf> {
+        validate_store_file_stem("journal run id", run_id)?;
         let active = self.journal_path(run_id);
-        if active.exists() {
+        if path_exists_no_follow(&active)? {
             return Ok(active);
         }
         let compacted = self.compacted_journal_path(run_id);
-        if compacted.exists() {
+        if path_exists_no_follow(&compacted)? {
             return Ok(compacted);
         }
         Err(anyhow::anyhow!("journal {run_id} does not exist"))
     }
 
     fn existing_operation_journal_path(&self, run_id: &str) -> anyhow::Result<PathBuf> {
+        validate_store_file_stem("operation journal run id", run_id)?;
         let active = self.operation_journal_path(run_id);
-        if active.exists() {
+        if path_exists_no_follow(&active)? {
             return Ok(active);
         }
         let compacted = self.compacted_operation_journal_path(run_id);
-        if compacted.exists() {
+        if path_exists_no_follow(&compacted)? {
             return Ok(compacted);
         }
         Err(anyhow::anyhow!("operation journal {run_id} does not exist"))
+    }
+
+    fn validate_external_destination(&self, destination: &Path) -> anyhow::Result<PathBuf> {
+        let destination = canonical_candidate_path(destination)?;
+        let root = fs::canonicalize(&self.root)?;
+        let metadata_root = fs::canonicalize(self.root.join(".shadox"))
+            .unwrap_or_else(|_| self.root.join(".shadox"));
+
+        if destination == metadata_root || destination.starts_with(&metadata_root) {
+            return Err(anyhow::anyhow!(
+                "destination must not be inside shadox metadata: {}",
+                destination.display()
+            ));
+        }
+        if destination == root || destination.starts_with(&root) || root.starts_with(&destination) {
+            return Err(anyhow::anyhow!(
+                "destination must be outside the workspace: {}",
+                destination.display()
+            ));
+        }
+        Ok(destination)
+    }
+
+    fn store_relative_label(&self, path: &Path) -> String {
+        path.strip_prefix(&self.store)
+            .ok()
+            .map(path_to_slash_string)
+            .unwrap_or_else(|| path.display().to_string())
     }
 }
 
@@ -1360,6 +2303,7 @@ fn apply_journal_event(
     entries: &mut BTreeMap<String, WorkspaceEntry>,
     event: &WorkspaceJournalEvent,
 ) -> anyhow::Result<()> {
+    validate_journal_event(event)?;
     match event.op {
         WorkspaceJournalOp::CreateFile
         | WorkspaceJournalOp::WriteFile
@@ -1389,6 +2333,133 @@ fn apply_journal_event(
     Ok(())
 }
 
+fn validate_checkpoint(checkpoint: &WorkspaceCheckpoint) -> anyhow::Result<()> {
+    validate_store_file_stem("checkpoint id", &checkpoint.checkpoint_id)?;
+    if let Some(parent) = &checkpoint.parent {
+        validate_store_file_stem("checkpoint parent", parent)?;
+    }
+    for (path, entry) in &checkpoint.entries {
+        checked_relative_path(path)?;
+        validate_checkpoint_entry(entry)?;
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_file_id(
+    expected: &str,
+    checkpoint: &WorkspaceCheckpoint,
+) -> anyhow::Result<()> {
+    if checkpoint.checkpoint_id == expected {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "checkpoint file id {expected} does not match checkpoint_id {}",
+            checkpoint.checkpoint_id
+        ))
+    }
+}
+
+fn validate_journal_event(event: &WorkspaceJournalEvent) -> anyhow::Result<()> {
+    if event.schema_version != FS_JOURNAL_SCHEMA_VERSION {
+        return Err(anyhow::anyhow!(
+            "unsupported journal schema version: {}",
+            event.schema_version
+        ));
+    }
+    if event.seq == 0 {
+        return Err(anyhow::anyhow!("journal event seq must be greater than 0"));
+    }
+    checked_relative_path(&event.path)?;
+    if let Some(source_path) = &event.source_path {
+        checked_relative_path(source_path)?;
+    }
+    validate_store_file_stem("journal event base checkpoint", &event.base_checkpoint)?;
+    validate_store_file_stem("journal event target checkpoint", &event.target_checkpoint)?;
+    if let Some(entry) = &event.before {
+        validate_checkpoint_entry(entry)?;
+    }
+    if let Some(entry) = &event.after {
+        validate_checkpoint_entry(entry)?;
+    }
+    Ok(())
+}
+
+fn validate_operation_event(event: &WorkspaceOperationEvent) -> anyhow::Result<()> {
+    if event.schema_version != FS_OPERATION_JOURNAL_SCHEMA_VERSION {
+        return Err(anyhow::anyhow!(
+            "unsupported operation journal schema version: {}",
+            event.schema_version
+        ));
+    }
+    if event.seq == 0 {
+        return Err(anyhow::anyhow!(
+            "operation journal event seq must be greater than 0"
+        ));
+    }
+    validate_store_file_stem("operation event base checkpoint", &event.base_checkpoint)?;
+    validate_operation(&event.op)
+}
+
+fn validate_checkpoint_entry(entry: &WorkspaceEntry) -> anyhow::Result<()> {
+    if let WorkspaceEntry::File { object, hash, .. } = entry {
+        validate_content_id(object)?;
+        validate_content_id(hash)?;
+        if hash != object {
+            return Err(anyhow::anyhow!(
+                "checkpoint file hash must match object id: hash {hash}, object {object}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_parent_mismatches_for_verify(checkpoints: &[WorkspaceCheckpoint]) -> Vec<String> {
+    let parent_by_id = checkpoints
+        .iter()
+        .map(|checkpoint| {
+            (
+                checkpoint.checkpoint_id.as_str(),
+                checkpoint.parent.as_deref(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut invalid = Vec::new();
+    for checkpoint in checkpoints {
+        let Some(parent) = checkpoint.parent.as_deref() else {
+            continue;
+        };
+        if parent == checkpoint.checkpoint_id {
+            invalid.push(format!(
+                "{}: checkpoint parent must not reference itself",
+                checkpoint.checkpoint_id
+            ));
+            continue;
+        }
+
+        let mut seen = BTreeSet::new();
+        seen.insert(checkpoint.checkpoint_id.as_str());
+        let mut cursor = Some(parent);
+        while let Some(parent) = cursor {
+            if !parent_by_id.contains_key(parent) {
+                invalid.push(format!(
+                    "{}: missing parent checkpoint {}",
+                    checkpoint.checkpoint_id, parent
+                ));
+                break;
+            }
+            if !seen.insert(parent) {
+                invalid.push(format!(
+                    "{}: checkpoint parent chain contains cycle at {}",
+                    checkpoint.checkpoint_id, parent
+                ));
+                break;
+            }
+            cursor = parent_by_id.get(parent).copied().flatten();
+        }
+    }
+    invalid
+}
+
 fn journal_event_within_limit(
     event: &WorkspaceJournalEvent,
     until_seq: Option<usize>,
@@ -1407,21 +2478,47 @@ fn operation_event_within_limit(
         && until_ts.is_none_or(|limit| event.ts <= limit)
 }
 
+fn replay_checkpoint_suffix(until_seq: Option<usize>, until_ts: Option<u128>) -> String {
+    match (until_seq, until_ts) {
+        (Some(seq), Some(ts)) => format!("{seq}_ts_{ts}"),
+        (Some(seq), None) => seq.to_string(),
+        (None, Some(ts)) => format!("ts_{ts}"),
+        (None, None) => "all".to_string(),
+    }
+}
+
 fn apply_operation_event(
     store: &WorkspaceStore,
     destination: &Path,
     event: &WorkspaceOperationEvent,
 ) -> anyhow::Result<()> {
     match &event.op {
-        WorkspaceOperation::CreateFile { path } => {
-            let path = destination.join(checked_relative_path(path)?);
+        WorkspaceOperation::CreateFile { path, mode } => {
+            let path = checked_restore_target_path(destination, path)?;
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                create_dir_all_with_default_permissions(parent)?;
             }
-            File::create(path)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            if mode.is_some() {
+                apply_chmod_path(&path, false, *mode)?;
+            } else {
+                apply_default_file_permissions(&path)?;
+            }
         }
-        WorkspaceOperation::CreateDir { path } => {
-            fs::create_dir_all(destination.join(checked_relative_path(path)?))?;
+        WorkspaceOperation::CreateDir { path, mode } => {
+            let path = checked_restore_path(destination, path)?;
+            if let Some(parent) = path.parent() {
+                create_dir_all_with_default_permissions(parent)?;
+            }
+            fs::create_dir(&path)?;
+            if mode.is_some() {
+                apply_chmod_path(&path, false, *mode)?;
+            } else {
+                apply_default_dir_permissions(&path)?;
+            }
         }
         WorkspaceOperation::Write {
             path,
@@ -1429,27 +2526,19 @@ fn apply_operation_event(
             object,
             len,
         } => {
-            validate_content_id(object)?;
-            let payload = fs::read(store.object_path(object))?;
-            if payload.len() as u64 != *len {
-                return Err(anyhow::anyhow!(
-                    "write event seq {} expected object length {}, found {}",
-                    event.seq,
-                    len,
-                    payload.len()
-                ));
-            }
-            let path = destination.join(checked_relative_path(path)?);
+            let payload = store.read_object_payload(object, *len)?;
+            let path = checked_restore_target_path(destination, path)?;
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                create_dir_all_with_default_permissions(parent)?;
             }
+            remove_non_file_restore_target(&path)?;
             let offset = usize::try_from(*offset)
                 .map_err(|_| anyhow::anyhow!("write offset is too large at seq {}", event.seq))?;
             let end = offset
                 .checked_add(payload.len())
                 .ok_or_else(|| anyhow::anyhow!("write range overflow at seq {}", event.seq))?;
             let mut contents = if path.exists() {
-                fs::read(&path)?
+                read_file_preserving_permissions(&path)?
             } else {
                 Vec::new()
             };
@@ -1460,65 +2549,351 @@ fn apply_operation_event(
                 contents.resize(end, 0);
             }
             contents[offset..end].copy_from_slice(&payload);
-            fs::write(path, contents)?;
+            write_file_preserving_permissions(&path, &contents)?;
         }
         WorkspaceOperation::Truncate { path, len } => {
-            let path = destination.join(checked_relative_path(path)?);
+            let path = checked_restore_target_path(destination, path)?;
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                create_dir_all_with_default_permissions(parent)?;
             }
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(path)?;
-            file.set_len(*len)?;
+            remove_non_file_restore_target(&path)?;
+            set_file_len_preserving_permissions(&path, *len)?;
         }
         WorkspaceOperation::DeletePath { path } => {
-            let path = destination.join(checked_relative_path(path)?);
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else if path.exists() {
-                fs::remove_file(path)?;
-            }
+            let path = checked_restore_target_path(destination, path)?;
+            remove_workspace_path(&path)?;
         }
         WorkspaceOperation::RenamePath { source_path, path } => {
-            let source = destination.join(checked_relative_path(source_path)?);
-            let target = destination.join(checked_relative_path(path)?);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+            let source = checked_restore_path(destination, source_path)?;
+            let target = checked_restore_target_path(destination, path)?;
+            if source == target {
+                return Ok(());
             }
+            if let Some(parent) = target.parent() {
+                create_dir_all_with_default_permissions(parent)?;
+            }
+            remove_workspace_path(&target)?;
             fs::rename(source, target)?;
         }
-        WorkspaceOperation::Chmod { path, readonly } => {
-            let path = destination.join(checked_relative_path(path)?);
-            let mut permissions = fs::metadata(&path)?.permissions();
-            permissions.set_readonly(*readonly);
-            fs::set_permissions(path, permissions)?;
+        WorkspaceOperation::Chmod {
+            path,
+            readonly,
+            mode,
+        } => {
+            let path = checked_restore_path(destination, path)?;
+            apply_chmod_path(&path, *readonly, *mode)?;
         }
         WorkspaceOperation::Fsync { path } => {
-            let path = destination.join(checked_relative_path(path)?);
-            if path.is_file() {
-                File::open(path)?.sync_all()?;
-            }
+            let path = checked_restore_path(destination, path)?;
+            sync_existing_file(&path)?;
         }
     }
     Ok(())
 }
 
+fn sync_existing_file(path: &Path) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    match File::open(path).and_then(|file| file.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok(OpenOptions::new().write(true).open(path)?.sync_all()?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_file_preserving_permissions(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let existing_file = regular_file_exists_no_follow(path)?;
+    with_temporary_write_permission(path, || Ok(fs::write(path, contents)?))?;
+    if !existing_file {
+        apply_default_file_permissions(path)?;
+    }
+    Ok(())
+}
+
+fn read_file_preserving_permissions(path: &Path) -> anyhow::Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            with_temporary_read_permission(path, || Ok(fs::read(path)?))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn set_file_len_preserving_permissions(path: &Path, len: u64) -> anyhow::Result<()> {
+    let existing_file = regular_file_exists_no_follow(path)?;
+    with_temporary_write_permission(path, || {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        Ok(file.set_len(len)?)
+    })?;
+    if !existing_file {
+        apply_default_file_permissions(path)?;
+    }
+    Ok(())
+}
+
+fn regular_file_exists_no_follow(path: &Path) -> anyhow::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn create_dir_all_with_default_permissions(path: &Path) -> anyhow::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(anyhow::anyhow!(
+                    "path is not a directory: {}",
+                    current.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+                apply_default_dir_permissions(&current)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn with_temporary_read_permission<F, T>(path: &Path, op: F) -> anyhow::Result<T>
+where
+    F: Fn() -> anyhow::Result<T>,
+{
+    with_temporary_permissions(path, readable_permissions, op)
+}
+
+fn with_temporary_write_permission<F>(path: &Path, op: F) -> anyhow::Result<()>
+where
+    F: Fn() -> anyhow::Result<()>,
+{
+    match op() {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
+        {
+            with_temporary_permissions(path, writable_permissions, op)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn with_temporary_permissions<F, T, A>(path: &Path, adjust: A, op: F) -> anyhow::Result<T>
+where
+    F: Fn() -> anyhow::Result<T>,
+    A: FnOnce(&fs::Permissions) -> fs::Permissions,
+{
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(anyhow::anyhow!(
+            "path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let original_permissions = metadata.permissions();
+    fs::set_permissions(path, adjust(&original_permissions))?;
+    let result = op();
+    let restore_result = fs::set_permissions(path, original_permissions);
+    if let Err(error) = restore_result {
+        return Err(error.into());
+    }
+    result
+}
+
+#[cfg(unix)]
+fn readable_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut readable = permissions.clone();
+    readable.set_mode(permissions.mode() | 0o400);
+    readable
+}
+
+#[cfg(not(unix))]
+fn readable_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    let mut readable = permissions.clone();
+    readable.set_readonly(false);
+    readable
+}
+
+#[cfg(unix)]
+fn writable_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut writable = permissions.clone();
+    writable.set_mode(permissions.mode() | 0o200);
+    writable
+}
+
+#[cfg(not(unix))]
+fn writable_permissions(permissions: &fs::Permissions) -> fs::Permissions {
+    let mut writable = permissions.clone();
+    writable.set_readonly(false);
+    writable
+}
+
+fn chmod_mode(mode: u32) -> u32 {
+    mode & 0o7777
+}
+
+fn apply_chmod_path(path: &Path, readonly: bool, mode: Option<u32>) -> anyhow::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    apply_chmod_permissions(&mut permissions, readonly, mode);
+    Ok(fs::set_permissions(path, permissions)?)
+}
+
+fn apply_default_file_permissions(path: &Path) -> anyhow::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    set_default_file_permissions(&mut permissions);
+    Ok(fs::set_permissions(path, permissions)?)
+}
+
+fn apply_default_dir_permissions(path: &Path) -> anyhow::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    set_default_dir_permissions(&mut permissions);
+    Ok(fs::set_permissions(path, permissions)?)
+}
+
+#[cfg(unix)]
+fn set_default_file_permissions(permissions: &mut fs::Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+
+    permissions.set_mode(0o666);
+}
+
+#[cfg(unix)]
+fn set_default_dir_permissions(permissions: &mut fs::Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+
+    permissions.set_mode(0o777);
+}
+
+#[cfg(not(unix))]
+fn set_default_file_permissions(permissions: &mut fs::Permissions) {
+    permissions.set_readonly(false);
+}
+
+#[cfg(not(unix))]
+fn set_default_dir_permissions(permissions: &mut fs::Permissions) {
+    permissions.set_readonly(false);
+}
+
+#[cfg(unix)]
+fn apply_chmod_permissions(permissions: &mut fs::Permissions, readonly: bool, mode: Option<u32>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(mode) = mode {
+        permissions.set_mode(chmod_mode(mode));
+    } else {
+        permissions.set_readonly(readonly);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_chmod_permissions(permissions: &mut fs::Permissions, readonly: bool, _mode: Option<u32>) {
+    permissions.set_readonly(readonly);
+}
+
+fn prepare_destination_dir(destination: &Path, force: bool) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(metadata) = metadata {
+        if metadata.is_dir() {
+            if !force && destination.read_dir()?.next().is_some() {
+                return Err(anyhow::anyhow!(
+                    "destination is not empty; pass --force to replace it"
+                ));
+            }
+            if force {
+                fs::remove_dir_all(destination)?;
+            }
+        } else if force {
+            remove_workspace_path(destination)?;
+        } else {
+            return Err(anyhow::anyhow!(
+                "destination exists and is not a directory; pass --force to replace it"
+            ));
+        }
+    }
+    fs::create_dir_all(destination)?;
+    Ok(())
+}
+
 fn replace_workspace_from_dir(store: &WorkspaceStore, source: &Path) -> anyhow::Result<()> {
-    let current = store.snapshot_entries_without_objects()?;
-    let mut removable = current.keys().cloned().collect::<Vec<_>>();
+    validate_copy_tree_source(source, source)?;
+    let mut removable = store.snapshot_existing_paths()?;
     removable.sort_by_key(|path| std::cmp::Reverse(path_depth(path)));
     for relative in removable {
         let path = store.root.join(relative_path(&relative));
-        if path.is_dir() {
-            fs::remove_dir_all(path)?;
-        } else if path.exists() {
-            fs::remove_file(path)?;
-        }
+        remove_workspace_path(&path)?;
     }
     copy_tree(source, &store.root, source)
+}
+
+fn validate_copy_tree_source(source_root: &Path, dir: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let source = entry.path();
+        let relative = source.strip_prefix(source_root)?;
+        validate_relative_path_components(relative)?;
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.file_type().is_symlink() {
+            return Err(anyhow::anyhow!(
+                "restore source path must not be a symlink: {}",
+                source.display()
+            ));
+        } else if metadata.is_dir() {
+            validate_copy_tree_source(source_root, &source)?;
+        } else if !metadata.is_file() {
+            return Err(anyhow::anyhow!(
+                "unsupported restore source file type: {}",
+                source.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_path_components(relative: &Path) -> anyhow::Result<()> {
+    for component in relative.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "restore source path must stay inside restore root: {}",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree(source_root: &Path, destination_root: &Path, dir: &Path) -> anyhow::Result<()> {
@@ -1526,17 +2901,28 @@ fn copy_tree(source_root: &Path, destination_root: &Path, dir: &Path) -> anyhow:
         let entry = entry?;
         let source = entry.path();
         let relative = source.strip_prefix(source_root)?;
-        let destination = destination_root.join(relative);
-        let metadata = fs::metadata(&source)?;
-        if metadata.is_dir() {
-            fs::create_dir_all(&destination)?;
+        let destination = checked_child_path(destination_root, relative)?;
+        let metadata = fs::symlink_metadata(&source)?;
+        if metadata.file_type().is_symlink() {
+            return Err(anyhow::anyhow!(
+                "restore source path must not be a symlink: {}",
+                source.display()
+            ));
+        } else if metadata.is_dir() {
+            create_dir_all_with_default_permissions(&destination)?;
             copy_tree(source_root, destination_root, &source)?;
+            fs::set_permissions(&destination, metadata.permissions())?;
         } else if metadata.is_file() {
             if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
+                create_dir_all_with_default_permissions(parent)?;
             }
             fs::copy(&source, &destination)?;
             fs::set_permissions(&destination, metadata.permissions())?;
+        } else {
+            return Err(anyhow::anyhow!(
+                "unsupported restore source file type: {}",
+                source.display()
+            ));
         }
     }
     Ok(())
@@ -1544,13 +2930,19 @@ fn copy_tree(source_root: &Path, destination_root: &Path, dir: &Path) -> anyhow:
 
 fn validate_operation(op: &WorkspaceOperation) -> anyhow::Result<()> {
     match op {
-        WorkspaceOperation::CreateFile { path }
-        | WorkspaceOperation::CreateDir { path }
-        | WorkspaceOperation::Truncate { path, .. }
+        WorkspaceOperation::CreateFile { path, mode }
+        | WorkspaceOperation::CreateDir { path, mode } => {
+            checked_relative_path(path)?;
+            validate_mode(*mode)?;
+        }
+        WorkspaceOperation::Truncate { path, .. }
         | WorkspaceOperation::DeletePath { path }
-        | WorkspaceOperation::Chmod { path, .. }
         | WorkspaceOperation::Fsync { path } => {
             checked_relative_path(path)?;
+        }
+        WorkspaceOperation::Chmod { path, mode, .. } => {
+            checked_relative_path(path)?;
+            validate_mode(*mode)?;
         }
         WorkspaceOperation::Write { path, object, .. } => {
             checked_relative_path(path)?;
@@ -1560,6 +2952,17 @@ fn validate_operation(op: &WorkspaceOperation) -> anyhow::Result<()> {
             checked_relative_path(source_path)?;
             checked_relative_path(path)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_mode(mode: Option<u32>) -> anyhow::Result<()> {
+    if let Some(mode) = mode
+        && mode != chmod_mode(mode)
+    {
+        return Err(anyhow::anyhow!(
+            "operation mode must only contain permission bits: {mode:o}"
+        ));
     }
     Ok(())
 }
@@ -1699,11 +3102,141 @@ fn referenced_objects(checkpoints: &[WorkspaceCheckpoint]) -> BTreeSet<String> {
 }
 
 fn normalize_root(root: &Path) -> anyhow::Result<PathBuf> {
-    if root.exists() {
-        return Ok(fs::canonicalize(root)?);
+    if !root.exists() {
+        fs::create_dir_all(root)?;
     }
-    fs::create_dir_all(root)?;
+    normalize_existing_root(root)
+}
+
+fn normalize_existing_root(root: &Path) -> anyhow::Result<PathBuf> {
+    let metadata = match fs::metadata(root) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(anyhow::anyhow!(
+                "workspace root does not exist: {}",
+                root.display()
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !metadata.is_dir() {
+        return Err(anyhow::anyhow!(
+            "workspace root is not a directory: {}",
+            root.display()
+        ));
+    }
     Ok(fs::canonicalize(root)?)
+}
+
+fn validate_metadata_store_root(root: &Path, store: &Path) -> anyhow::Result<()> {
+    ensure_optional_real_directory(&root.join(".shadox"), "workspace metadata directory")?;
+    ensure_optional_real_directory(store, "workspace metadata root")?;
+    validate_metadata_store_subdirectories(store)
+}
+
+fn ensure_metadata_store_directories(root: &Path, store: &Path) -> anyhow::Result<()> {
+    ensure_real_directory(&root.join(".shadox"), "workspace metadata directory")?;
+    ensure_real_directory(store, "workspace metadata root")?;
+    ensure_real_metadata_store_subdirectories(store)
+}
+
+fn validate_metadata_store_subdirectories(store: &Path) -> anyhow::Result<()> {
+    ensure_optional_real_directory(
+        &store.join(OBJECT_DIR),
+        "workspace metadata objects directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(CHECKPOINT_DIR),
+        "workspace metadata checkpoints directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(JOURNAL_DIR),
+        "workspace metadata journals directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(JOURNAL_DIR).join(COMPACTED_DIR),
+        "workspace metadata compacted journals directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(OPERATION_JOURNAL_DIR),
+        "workspace metadata operation journals directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(OPERATION_JOURNAL_DIR).join(COMPACTED_DIR),
+        "workspace metadata compacted operation journals directory",
+    )?;
+    ensure_optional_real_directory(
+        &store.join(RESTORE_DIR),
+        "workspace metadata restores directory",
+    )?;
+    ensure_optional_real_directory(&store.join(REF_DIR), "workspace metadata refs directory")
+}
+
+fn ensure_real_metadata_store_subdirectories(store: &Path) -> anyhow::Result<()> {
+    ensure_real_directory(
+        &store.join(OBJECT_DIR),
+        "workspace metadata objects directory",
+    )?;
+    ensure_real_directory(
+        &store.join(CHECKPOINT_DIR),
+        "workspace metadata checkpoints directory",
+    )?;
+    ensure_real_directory(
+        &store.join(JOURNAL_DIR),
+        "workspace metadata journals directory",
+    )?;
+    ensure_real_directory(
+        &store.join(JOURNAL_DIR).join(COMPACTED_DIR),
+        "workspace metadata compacted journals directory",
+    )?;
+    ensure_real_directory(
+        &store.join(OPERATION_JOURNAL_DIR),
+        "workspace metadata operation journals directory",
+    )?;
+    ensure_real_directory(
+        &store.join(OPERATION_JOURNAL_DIR).join(COMPACTED_DIR),
+        "workspace metadata compacted operation journals directory",
+    )?;
+    ensure_real_directory(
+        &store.join(RESTORE_DIR),
+        "workspace metadata restores directory",
+    )?;
+    ensure_real_directory(&store.join(REF_DIR), "workspace metadata refs directory")
+}
+
+fn ensure_optional_real_directory(path: &Path, label: &str) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(anyhow::anyhow!(
+            "{label} is not a directory: {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Err(anyhow::anyhow!(
+            "{label} is not a directory: {}",
+            path.display()
+        )),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_real_directory(path: &Path, label: &str) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(anyhow::anyhow!(
+            "{label} is not a directory: {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => Err(anyhow::anyhow!(
+            "{label} is not a directory: {}",
+            path.display()
+        )),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn relative_string(root: &Path, path: &Path) -> anyhow::Result<String> {
@@ -1744,6 +3277,280 @@ fn checked_relative_path(relative: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+fn checked_restore_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let relative = checked_relative_path(relative)?;
+    checked_child_path_with_policy(root, &relative, false)
+}
+
+fn checked_restore_target_path(root: &Path, relative: &str) -> anyhow::Result<PathBuf> {
+    let relative = checked_relative_path(relative)?;
+    checked_child_path_with_policy(root, &relative, true)
+}
+
+fn checked_child_path(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
+    checked_child_path_with_policy(root, relative, false)
+}
+
+fn checked_child_path_with_policy(
+    root: &Path,
+    relative: &Path,
+    allow_final_symlink: bool,
+) -> anyhow::Result<PathBuf> {
+    let parts = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name.to_owned()),
+            _ => Err(anyhow::anyhow!(
+                "restore path must stay inside the destination: {}",
+                relative.display()
+            )),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut path = root.to_path_buf();
+    for (index, name) in parts.iter().enumerate() {
+        path.push(name);
+        if allow_final_symlink && index + 1 == parts.len() {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(anyhow::anyhow!(
+                    "restore path must not traverse symlink: {}",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(path)
+}
+
+fn remove_workspace_path(path: &Path) -> anyhow::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(true)
+}
+
+fn remove_non_file_restore_target(path: &Path) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !metadata.is_file() {
+        remove_workspace_path(path)?;
+    }
+    Ok(())
+}
+
+fn remove_non_dir_restore_target(path: &Path) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if !metadata.is_dir() {
+        remove_workspace_path(path)?;
+    }
+    Ok(())
+}
+
+fn validate_store_file_stem(kind: &str, value: &str) -> anyhow::Result<()> {
+    let is_safe = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+    if is_safe {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("{kind} must be a safe file name: {value}"))
+    }
+}
+
+fn checkpoint_file_stem(path: &Path) -> anyhow::Result<&str> {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "checkpoint file has no valid UTF-8 stem: {}",
+                path.display()
+            )
+        })
+}
+
+fn journal_file_stem(path: &Path) -> anyhow::Result<&str> {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow::anyhow!("journal file has no valid UTF-8 stem: {}", path.display()))
+}
+
+fn read_regular_file_to_string(path: &Path) -> anyhow::Result<String> {
+    Ok(String::from_utf8(read_regular_file_bytes(path)?)?)
+}
+
+fn read_optional_regular_file_to_string(path: &Path) -> anyhow::Result<Option<String>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !metadata.is_file() {
+        return Err(anyhow::anyhow!(
+            "path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(Some(String::from_utf8(fs::read(path)?)?))
+}
+
+fn path_exists_no_follow(path: &Path) -> anyhow::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_regular_file_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(anyhow::anyhow!(
+            "path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    Ok(fs::read(path)?)
+}
+
+fn path_to_slash_string(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => Some(value.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn canonical_candidate_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut cursor = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if cursor.exists() {
+        return Ok(fs::canonicalize(cursor)?);
+    }
+
+    let mut missing = Vec::new();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        missing.push(name.to_owned());
+        if !cursor.pop() {
+            break;
+        }
+    }
+
+    let mut normalized = fs::canonicalize(cursor)?;
+    for component in missing.iter().rev() {
+        normalized.push(component);
+    }
+    Ok(normalized)
+}
+
+fn write_operation_journal_file(
+    path: &Path,
+    events: &[WorkspaceOperationEvent],
+) -> anyhow::Result<()> {
+    let mut contents = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut contents, event)?;
+        contents.write_all(b"\n")?;
+    }
+    atomic_write(path, &contents)
+}
+
+fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let parent = writable_parent(path);
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?;
+    let temp = parent.join(format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        Uuid::new_v4().simple()
+    ));
+
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        install_temp_file(&temp, path)?;
+        sync_parent_dir(path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn install_temp_file(temp: &Path, path: &Path) -> anyhow::Result<()> {
+    match fs::rename(temp, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) if path_exists_no_follow(path)? => {
+            fs::remove_file(path)?;
+            fs::rename(temp, path).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to replace {} after removing existing target: {err}; original rename error: {rename_err}",
+                    path.display()
+                )
+            })
+        }
+        Err(err) => Err(anyhow::anyhow!(
+            "failed to install {} atomically: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn writable_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> anyhow::Result<()> {
+    File::open(writable_parent(path))?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 fn path_depth(relative: &str) -> usize {
     relative.split('/').count()
 }
@@ -1769,7 +3576,11 @@ fn content_id(bytes: &[u8]) -> String {
 }
 
 fn validate_content_id(value: &str) -> anyhow::Result<()> {
-    if value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if value.len() == 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, 'a'..='f'))
+    {
         Ok(())
     } else {
         Err(anyhow::anyhow!("invalid content object id: {value}"))
@@ -1792,6 +3603,129 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(target_os = "linux")]
+    const OPERATION_REPLAY_UMASK_CHILD_ENV: &str = "SHADOX_OPERATION_REPLAY_UMASK_CHILD";
+
+    #[cfg(target_os = "linux")]
+    const CHECKPOINT_RESTORE_UMASK_CHILD_ENV: &str = "SHADOX_CHECKPOINT_RESTORE_UMASK_CHILD";
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_dangling_symlink_leaf() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let missing = dir.path().join("missing-target.txt");
+        symlink(&missing, &target).unwrap();
+
+        assert!(path_exists_no_follow(&target).unwrap());
+        assert!(!target.exists());
+
+        atomic_write(&target, b"payload").unwrap();
+
+        assert!(fs::symlink_metadata(&target).unwrap().is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert!(fs::symlink_metadata(&missing).is_err());
+    }
+
+    #[test]
+    fn mutable_workspace_store_uses_exclusive_lock() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let first = WorkspaceStore::open(&workspace).unwrap();
+        let error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("second mutable store unexpectedly acquired workspace lock"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("workspace is already locked"),
+            "{error:?}"
+        );
+
+        let readonly = WorkspaceStore::open_read_only(&workspace).unwrap();
+        assert!(readonly.status().unwrap().changes.is_empty());
+
+        drop(first);
+        WorkspaceStore::open(&workspace).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_store_rejects_symlink_lock_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-lock");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(STORE_DIR)).unwrap();
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, workspace.join(STORE_DIR).join(LOCK_FILE)).unwrap();
+
+        let error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a symlink lock file"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error
+                .to_string()
+                .contains("workspace metadata lock is not a regular file"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    }
+
+    #[test]
+    fn read_only_workspace_store_rejects_mutating_operations() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        {
+            let store = WorkspaceStore::open(&workspace).unwrap();
+            store.init_report().unwrap();
+        }
+
+        let readonly = WorkspaceStore::open_read_only(&workspace).unwrap();
+        let error = readonly
+            .create_checkpoint(None, None, true)
+            .expect_err("read-only store should reject checkpoint creation");
+        assert!(error.to_string().contains("opened read-only"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_replace_rejects_bad_restore_source_before_removing_live_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let source = dir.path().join("source");
+        let outside = dir.path().join("outside.txt");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::write(workspace.join("keep.txt"), "live").unwrap();
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, source.join("bad-link")).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let error = replace_workspace_from_dir(&store, &source).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("restore source path must not be a symlink"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+            "live"
+        );
+    }
+
     #[test]
     fn checkpoint_diff_and_rollback_restore_workspace() {
         let dir = tempdir().unwrap();
@@ -1810,7 +3744,7 @@ mod tests {
         fs::remove_file(workspace.join("src/lib.rs")).unwrap();
 
         let after = store
-            .create_checkpoint(Some("after".to_string()), None, false)
+            .create_checkpoint(Some("after".to_string()), None, true)
             .unwrap();
         let diff = store
             .diff_checkpoints(&before.checkpoint_id, &after.checkpoint_id)
@@ -1822,15 +3756,268 @@ mod tests {
                 .iter()
                 .any(|change| change.kind == WorkspaceChangeKind::Modified)
         );
+        assert_eq!(store.head().unwrap(), Some(after.checkpoint_id));
 
         let rollback = store.rollback(&before.checkpoint_id).unwrap();
         assert_eq!(rollback.restored_files, 2);
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
         assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
         assert_eq!(
             fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
             "old"
         );
         assert!(!workspace.join("new.txt").exists());
+    }
+
+    #[test]
+    fn rollback_replaces_directory_with_checkpoint_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_file(workspace.join("a.txt")).unwrap();
+        fs::create_dir(workspace.join("a.txt")).unwrap();
+        fs::write(workspace.join("a.txt/nested.txt"), "nested").unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
+    }
+
+    #[test]
+    fn rollback_replaces_file_with_checkpoint_directory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src"), "file placeholder").unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.restored_dirs, 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
+            "one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_replaces_symlink_leaf_with_checkpoint_file_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(outside.join("target.txt"), "outside").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_file(workspace.join("a.txt")).unwrap();
+        symlink(outside.join("target.txt"), workspace.join("a.txt")).unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_replaces_symlink_leaf_with_checkpoint_directory_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(workspace.join("src")).unwrap();
+        fs::write(workspace.join("src/lib.rs"), "one").unwrap();
+        fs::write(outside.join("keep.txt"), "outside").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_dir_all(workspace.join("src")).unwrap();
+        symlink(&outside, workspace.join("src")).unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.restored_dirs, 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "outside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_replaces_workspace_symlink_parent_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(workspace.join("link")).unwrap();
+        fs::write(workspace.join("link/a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let mut checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        checkpoint.entries.remove("link");
+        store.write_checkpoint(&checkpoint).unwrap();
+        fs::remove_dir_all(workspace.join("link")).unwrap();
+        symlink(&outside, workspace.join("link")).unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("link/a.txt")).unwrap(),
+            "one"
+        );
+        assert!(!outside.join("a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_removes_untracked_workspace_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        symlink(&outside, workspace.join("stray-link")).unwrap();
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.removed_paths, 1);
+        assert!(fs::symlink_metadata(workspace.join("stray-link")).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollback_removes_untracked_special_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store
+            .create_checkpoint(Some("base".to_string()), None, true)
+            .unwrap();
+        let fifo = workspace.join("events.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let report = store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert_eq!(report.removed_paths, 1);
+        assert!(!fifo.exists());
+        assert!(fs::symlink_metadata(&fifo).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_restore_dirs_use_stable_default_mode_after_process_umask() {
+        if let Some(root) = std::env::var_os(CHECKPOINT_RESTORE_UMASK_CHILD_ENV) {
+            run_checkpoint_restore_umask_child(Path::new(&root));
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("checkpoint_restore_dirs_use_stable_default_mode_after_process_umask")
+            .arg("--nocapture")
+            .env(CHECKPOINT_RESTORE_UMASK_CHILD_ENV, dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "child test failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_checkpoint_restore_umask_child(root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let previous = unsafe { libc::umask(0o077) };
+        let result = (|| {
+            let workspace = root.join("workspace");
+            let view = root.join("view");
+            fs::create_dir(&workspace)?;
+            fs::create_dir_all(workspace.join("src/nested"))?;
+            fs::write(workspace.join("src/nested/lib.rs"), "pub fn demo() {}\n")?;
+            let store = WorkspaceStore::open(&workspace)?;
+            let checkpoint = store.create_checkpoint(Some("base".to_string()), None, true)?;
+
+            fs::remove_dir_all(workspace.join("src"))?;
+            store.rollback(&checkpoint.checkpoint_id)?;
+            store.materialize(&checkpoint.checkpoint_id, &view, false)?;
+
+            for dir in [
+                workspace.join("src"),
+                workspace.join("src/nested"),
+                view.join("src"),
+                view.join("src/nested"),
+            ] {
+                assert_eq!(
+                    fs::metadata(&dir)?.permissions().mode() & 0o777,
+                    0o777,
+                    "{}",
+                    dir.display()
+                );
+            }
+            anyhow::Ok(())
+        })();
+        unsafe {
+            libc::umask(previous);
+        }
+        result.unwrap();
     }
 
     #[test]
@@ -1855,6 +4042,62 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_create_report_updates_head_without_source_run() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(workspace).unwrap();
+        let report = store
+            .create_checkpoint_with_commit_report(Some("base".to_string()), None)
+            .unwrap();
+
+        assert_eq!(report.checkpoint.message.as_deref(), Some("base"));
+        assert!(report.commit.is_none());
+        let summary = report.summary();
+        assert_eq!(summary.schema_version, SCHEMA_VERSION);
+        assert_eq!(summary.kind, "shadox.fs_checkpoint");
+        assert_eq!(summary.checkpoint.message.as_deref(), Some("base"));
+        assert!(summary.compact.is_none());
+        assert_eq!(
+            store.head().unwrap().as_deref(),
+            Some(report.checkpoint.checkpoint_id.as_str())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_rejects_unsupported_special_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let fifo = workspace.join("events.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let store = WorkspaceStore::open(workspace).unwrap();
+
+        let error = store
+            .create_checkpoint(Some("with fifo".to_string()), None, true)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported workspace file type")
+        );
+        assert!(store.head().unwrap().is_none());
+        assert!(fs::symlink_metadata(&fifo).is_ok());
+    }
+
+    #[test]
     fn verify_and_gc_report_store_health() {
         let dir = tempdir().unwrap();
         let workspace = dir.path();
@@ -1865,14 +4108,1128 @@ mod tests {
 
         let stray = store.store.join(OBJECT_DIR).join(content_id(b"stray"));
         fs::write(&stray, "stray").unwrap();
+        let non_object = store.store.join(OBJECT_DIR).join("scratch.tmp");
+        fs::write(&non_object, "keep").unwrap();
 
         let verify = store.verify().unwrap();
         assert!(verify.ok);
         assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.object_count, 2);
 
         let gc = store.gc().unwrap();
         assert_eq!(gc.removed_objects, 1);
         assert!(!stray.exists());
+        assert!(non_object.exists());
+    }
+
+    #[test]
+    fn open_read_only_does_not_initialize_empty_workspace() {
+        let dir = tempdir().unwrap();
+        let store = WorkspaceStore::open_read_only(dir.path()).unwrap();
+
+        let status = store.status().unwrap();
+        let checkpoints = store.list_checkpoints().unwrap();
+        let verify = store.verify().unwrap();
+
+        assert_eq!(status.head, None);
+        assert!(!status.dirty);
+        assert!(status.changes.is_empty());
+        assert!(checkpoints.is_empty());
+        assert!(verify.ok);
+        assert_eq!(verify.checkpoint_count, 0);
+        assert_eq!(verify.object_count, 0);
+        assert!(!dir.path().join(".shadox/fs").exists());
+    }
+
+    #[test]
+    fn workspace_store_rejects_file_workspace_root() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace-file");
+        fs::write(&workspace, "not a directory").unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a file workspace root"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace root is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a file workspace root"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace root is not a directory"),
+            "{read_error:?}"
+        );
+        assert!(!dir.path().join("workspace-file/.shadox").exists());
+    }
+
+    #[test]
+    fn workspace_store_rejects_file_metadata_root() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(workspace.join(".shadox")).unwrap();
+        fs::write(workspace.join(".shadox/fs"), "not a directory").unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a file metadata root"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata root is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a file metadata root"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata root is not a directory"),
+            "{read_error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join(".shadox/fs")).unwrap(),
+            "not a directory"
+        );
+    }
+
+    #[test]
+    fn workspace_store_rejects_file_metadata_directory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join(".shadox"), "not a directory").unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a file metadata directory"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a file metadata directory"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join(".shadox")).unwrap(),
+            "not a directory"
+        );
+    }
+
+    #[test]
+    fn workspace_store_rejects_file_metadata_subdirectory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(".shadox/fs")).unwrap();
+        fs::write(workspace.join(".shadox/fs/objects"), "not a directory").unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a file metadata subdirectory"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata objects directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a file metadata subdirectory"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata objects directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join(".shadox/fs/objects")).unwrap(),
+            "not a directory"
+        );
+    }
+
+    #[test]
+    fn workspace_store_rejects_file_compacted_metadata_subdirectory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir_all(workspace.join(".shadox/fs/journals")).unwrap();
+        fs::write(
+            workspace.join(".shadox/fs/journals/compacted"),
+            "not a directory",
+        )
+        .unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a file compacted metadata directory"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata compacted journals directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => {
+                panic!(
+                    "WorkspaceStore::open_read_only accepted a file compacted metadata directory"
+                )
+            }
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata compacted journals directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join(".shadox/fs/journals/compacted")).unwrap(),
+            "not a directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_store_rejects_symlink_metadata_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-metadata");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(workspace.join(".shadox")).unwrap();
+        symlink(&outside, workspace.join(".shadox/fs")).unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a symlink metadata root"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata root is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a symlink metadata root"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata root is not a directory"),
+            "{read_error:?}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_store_rejects_symlink_metadata_directory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-metadata");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, workspace.join(".shadox")).unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a symlink metadata directory"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open_read_only accepted a symlink metadata directory"),
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_store_rejects_symlink_metadata_subdirectory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-objects");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir_all(workspace.join(".shadox/fs")).unwrap();
+        symlink(&outside, workspace.join(".shadox/fs/objects")).unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => panic!("WorkspaceStore::open accepted a symlink metadata subdirectory"),
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata objects directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => {
+                panic!("WorkspaceStore::open_read_only accepted a symlink metadata subdirectory")
+            }
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata objects directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_store_rejects_symlink_compacted_metadata_subdirectory() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-compacted-journals");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir_all(workspace.join(".shadox/fs/journals")).unwrap();
+        symlink(&outside, workspace.join(".shadox/fs/journals/compacted")).unwrap();
+
+        let write_error = match WorkspaceStore::open(&workspace) {
+            Ok(_) => {
+                panic!("WorkspaceStore::open accepted a symlink compacted metadata directory")
+            }
+            Err(err) => err,
+        };
+        assert!(
+            write_error
+                .to_string()
+                .contains("workspace metadata compacted journals directory is not a directory"),
+            "{write_error:?}"
+        );
+        let read_error = match WorkspaceStore::open_read_only(&workspace) {
+            Ok(_) => {
+                panic!(
+                    "WorkspaceStore::open_read_only accepted a symlink compacted metadata directory"
+                )
+            }
+            Err(err) => err,
+        };
+        assert!(
+            read_error
+                .to_string()
+                .contains("workspace metadata compacted journals directory is not a directory"),
+            "{read_error:?}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_ignores_object_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-object");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("keep.txt"), "keep").unwrap();
+        fs::write(&outside, "stray").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let stray_object = content_id(b"stray");
+        let stray_path = store.object_path(&stray_object);
+        symlink(&outside, &stray_path).unwrap();
+
+        let gc = store.gc().unwrap();
+
+        assert_eq!(gc.removed_objects, 0);
+        assert!(
+            fs::symlink_metadata(&stray_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "stray");
+    }
+
+    #[test]
+    fn verify_reports_object_path_that_is_not_a_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"one");
+        fs::remove_file(store.object_path(&object)).unwrap();
+        fs::create_dir(store.object_path(&object)).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert!(verify.missing_objects.is_empty());
+        assert_eq!(verify.corrupt_objects, vec![object]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn object_symlink_is_corrupt_and_not_restored() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        let outside = dir.path().join("outside-object");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(&outside, "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"one");
+        fs::remove_file(store.object_path(&object)).unwrap();
+        symlink(&outside, store.object_path(&object)).unwrap();
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert!(verify.missing_objects.is_empty());
+        assert_eq!(verify.corrupt_objects, vec![object]);
+        assert_eq!(verify.object_count, 0);
+
+        let error = store
+            .materialize(&checkpoint.checkpoint_id, &view, false)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:?}"
+        );
+        assert!(!view.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_rewrites_object_symlink_to_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside-object");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(&outside, "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let object = content_id(b"one");
+        symlink(&outside, store.object_path(&object)).unwrap();
+
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        assert!(checkpoint.entries.contains_key("a.txt"));
+        assert!(
+            !fs::symlink_metadata(store.object_path(&object))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(store.object_path(&object)).unwrap(), b"one");
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn checkpoint_rewrites_object_directory_to_regular_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let object = content_id(b"one");
+        fs::create_dir(store.object_path(&object)).unwrap();
+        fs::write(store.object_path(&object).join("nested"), "ignored").unwrap();
+
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        assert!(checkpoint.entries.contains_key("a.txt"));
+        assert!(store.object_path(&object).is_file());
+        assert_eq!(fs::read(store.object_path(&object)).unwrap(), b"one");
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn checkpoint_rewrites_corrupt_content_addressed_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let object = content_id(b"one");
+        fs::write(store.object_path(&object), "corrupt").unwrap();
+
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        assert!(checkpoint.entries.contains_key("a.txt"));
+        assert_eq!(fs::read(store.object_path(&object)).unwrap(), b"one");
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn rollback_rejects_corrupt_object_without_overwriting_workspace_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"one");
+        fs::write(workspace.join("a.txt"), "current").unwrap();
+        fs::write(workspace.join("extra.txt"), "keep").unwrap();
+        let after = store.create_checkpoint(None, None, true).unwrap();
+        fs::write(store.object_path(&object), "corrupt").unwrap();
+
+        let error = store.rollback(&checkpoint.checkpoint_id).unwrap_err();
+
+        assert!(
+            error.to_string().contains("corrupt object content"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("extra.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(store.head().unwrap(), Some(after.checkpoint_id));
+    }
+
+    #[test]
+    fn rollback_rejects_unwritable_head_ref_before_mutating_workspace() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::write(workspace.join("a.txt"), "current").unwrap();
+        fs::write(workspace.join("extra.txt"), "keep").unwrap();
+        fs::remove_file(store.head_path()).unwrap();
+        fs::create_dir(store.head_path()).unwrap();
+
+        let error = store.rollback(&checkpoint.checkpoint_id).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("workspace metadata head ref is not a regular file"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("extra.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn materialize_rejects_corrupt_object_without_writing_bad_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(workspace.join("b.txt"), "two").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"two");
+        fs::write(store.object_path(&object), "corrupt").unwrap();
+
+        let error = store
+            .materialize(&checkpoint.checkpoint_id, &view, false)
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("corrupt object content"),
+            "{error:?}"
+        );
+        assert!(!view.exists());
+    }
+
+    #[test]
+    fn head_rejects_unsafe_checkpoint_ref() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        fs::write(store.head_path(), "../escape\n").unwrap();
+
+        let error = store.head().unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("head checkpoint id must be a safe file name"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn verify_reports_unsafe_head_ref_without_failing() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::write(store.head_path(), "../escape\n").unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_refs.len(), 1);
+        assert!(
+            verify.invalid_refs[0].contains("head checkpoint id must be a safe file name"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_head_ref_path_that_is_not_a_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_file(store.head_path()).unwrap();
+        fs::create_dir(store.head_path()).unwrap();
+
+        let head_error = store.head().unwrap_err();
+        assert!(
+            head_error.to_string().contains("not a regular file"),
+            "{head_error:?}"
+        );
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_refs.len(), 1);
+        assert!(
+            verify.invalid_refs[0].contains("not a regular file"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_reports_dangling_head_ref_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::remove_file(store.head_path()).unwrap();
+        symlink(workspace.join("missing-head-target"), store.head_path()).unwrap();
+
+        let head_error = store.head().unwrap_err();
+        assert!(
+            head_error.to_string().contains("not a regular file"),
+            "{head_error:?}"
+        );
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_refs.len(), 1);
+        assert!(
+            verify.invalid_refs[0].contains("not a regular file"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_missing_head_checkpoint() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::write(store.head_path(), "ckpt_missing\n").unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(
+            verify.invalid_refs,
+            vec!["head: missing checkpoint ckpt_missing"]
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_operation_journal_missing_write_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+        let object = content_id(b"rust");
+        fs::remove_file(store.object_path(&object)).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_journals.len(), 1);
+        assert!(
+            verify.invalid_journals[0].contains("invalid write object"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.invalid_refs.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_journal_path_that_is_not_a_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        fs::create_dir(store.journal_path(&run_id.to_string())).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_journals.len(), 1);
+        assert!(
+            verify.invalid_journals[0].contains("not a regular file"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.invalid_refs.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_non_file_journal_conflict_path_without_failing() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        let active = store.journal_path(&run_id.to_string());
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::create_dir(&active).unwrap();
+        fs::write(&compacted, "").unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert!(!verify.invalid_journals.is_empty());
+        assert!(
+            verify
+                .invalid_journals
+                .iter()
+                .any(|error| error.contains("not a regular file")),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.invalid_refs.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_file_id_mismatch_is_rejected_and_reported() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let mut checkpoint = store
+            .create_checkpoint(Some("base".to_string()), None, true)
+            .unwrap();
+        checkpoint.checkpoint_id = "ckpt_other".to_string();
+        fs::write(
+            store.checkpoint_path("ckpt_mismatch"),
+            serde_json::to_string_pretty(&checkpoint).unwrap(),
+        )
+        .unwrap();
+
+        let load_error = store.load_checkpoint("ckpt_mismatch").unwrap_err();
+        assert!(
+            load_error
+                .to_string()
+                .contains("does not match checkpoint_id"),
+            "{load_error:?}"
+        );
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("ckpt_mismatch"),
+            "{verify:?}"
+        );
+    }
+
+    #[test]
+    fn verify_reports_checkpoint_path_that_is_not_a_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::create_dir(store.checkpoint_path("ckpt_directory")).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("not a regular file"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_refs.is_empty());
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_load_and_list_reject_checkpoint_path_that_is_not_a_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::create_dir(store.checkpoint_path("ckpt_directory")).unwrap();
+
+        let load_error = store.load_checkpoint("ckpt_directory").unwrap_err();
+        assert!(
+            load_error.to_string().contains("not a regular file"),
+            "{load_error:?}"
+        );
+
+        let list_error = store.list_checkpoints().unwrap_err();
+        assert!(
+            list_error.to_string().contains("not a regular file"),
+            "{list_error:?}"
+        );
+    }
+
+    #[test]
+    fn verify_reports_checkpoint_with_missing_parent() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let parent = store
+            .create_checkpoint(Some("parent".to_string()), None, true)
+            .unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let child = store
+            .create_checkpoint(Some("child".to_string()), None, true)
+            .unwrap();
+        assert_eq!(child.parent.as_deref(), Some(parent.checkpoint_id.as_str()));
+        fs::remove_file(store.checkpoint_path(&parent.checkpoint_id)).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("missing parent checkpoint"),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_checkpoint_parent_cycle() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let mut first = store
+            .create_checkpoint(Some("first".to_string()), None, true)
+            .unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let mut second = store
+            .create_checkpoint(Some("second".to_string()), None, true)
+            .unwrap();
+        first.parent = Some(second.checkpoint_id.clone());
+        second.parent = Some(first.checkpoint_id.clone());
+        store.write_checkpoint(&first).unwrap();
+        store.write_checkpoint(&second).unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 2);
+        assert_eq!(verify.invalid_checkpoints.len(), 2);
+        assert!(
+            verify
+                .invalid_checkpoints
+                .iter()
+                .all(|entry| entry.contains("parent chain contains cycle")),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_invalid_checkpoint_metadata_without_failing() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("safe.txt"), "safe").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::write(
+            store.checkpoint_path("ckpt_invalid"),
+            r#"{"checkpoint_id":"ckpt_invalid","entries":{"../escape.txt":{"type":"directory"}}}"#,
+        )
+        .unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("ckpt_invalid"),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_rejects_noncanonical_uppercase_content_id() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("safe.txt"), "safe").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let uppercase = content_id(b"safe").to_uppercase();
+        fs::write(
+            store.checkpoint_path("ckpt_uppercase"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "checkpoint_id": "ckpt_uppercase",
+                "created_at": epoch_millis(),
+                "root": workspace,
+                "entries": {
+                    "safe.txt": {
+                        "type": "file",
+                        "size": 4,
+                        "hash": uppercase,
+                        "object": uppercase,
+                        "readonly": false
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("invalid content object id"),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_hash_object_mismatch_is_rejected_and_reported() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("safe.txt"), "safe").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        fs::write(
+            store.checkpoint_path("ckpt_hash_mismatch"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "checkpoint_id": "ckpt_hash_mismatch",
+                "created_at": epoch_millis(),
+                "root": workspace,
+                "entries": {
+                    "safe.txt": {
+                        "type": "file",
+                        "size": 4,
+                        "hash": content_id(b"different"),
+                        "object": content_id(b"safe"),
+                        "readonly": false
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let load_error = store.load_checkpoint("ckpt_hash_mismatch").unwrap_err();
+        assert!(
+            load_error
+                .to_string()
+                .contains("checkpoint file hash must match object id"),
+            "{load_error:?}"
+        );
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("hash must match object id"),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn verify_reports_checkpoint_file_size_mismatch() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("safe.txt"), "safe").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let mut checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let WorkspaceEntry::File { size, .. } = checkpoint.entries.get_mut("safe.txt").unwrap()
+        else {
+            panic!("expected safe.txt file entry");
+        };
+        *size = 99;
+        fs::write(
+            store.checkpoint_path(&checkpoint.checkpoint_id),
+            serde_json::to_string_pretty(&checkpoint).unwrap(),
+        )
+        .unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.checkpoint_count, 1);
+        assert_eq!(verify.invalid_checkpoints.len(), 1);
+        assert!(
+            verify.invalid_checkpoints[0].contains("size mismatch"),
+            "{verify:?}"
+        );
+        assert!(verify.missing_objects.is_empty());
+        assert!(verify.corrupt_objects.is_empty());
+
+        let error = store.rollback(&checkpoint.checkpoint_id).unwrap_err();
+        assert!(error.to_string().contains("size mismatch"), "{error:?}");
     }
 
     #[test]
@@ -1894,6 +5251,347 @@ mod tests {
         assert_eq!(report.restored_files, 1);
         assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
         assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "two");
+    }
+
+    #[test]
+    fn materialize_force_replaces_directory_with_checkpoint_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::create_dir_all(view.join("a.txt")).unwrap();
+        fs::write(view.join("a.txt/nested.txt"), "nested").unwrap();
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &view, true)
+            .unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+    }
+
+    #[test]
+    fn materialize_rejects_workspace_and_metadata_destinations() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        let workspace_error = store
+            .materialize(&checkpoint.checkpoint_id, &workspace, true)
+            .unwrap_err();
+        assert!(
+            workspace_error
+                .to_string()
+                .contains("outside the workspace"),
+            "{workspace_error:?}"
+        );
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
+        assert!(workspace.join(".shadox/fs").is_dir());
+
+        let workspace_child = workspace.join("view");
+        fs::create_dir(&workspace_child).unwrap();
+        fs::write(workspace_child.join("keep.txt"), "keep").unwrap();
+        let workspace_child_error = store
+            .materialize(&checkpoint.checkpoint_id, &workspace_child, true)
+            .unwrap_err();
+        assert!(
+            workspace_child_error
+                .to_string()
+                .contains("outside the workspace"),
+            "{workspace_child_error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_child.join("keep.txt")).unwrap(),
+            "keep"
+        );
+
+        let ancestor_error = store
+            .materialize(&checkpoint.checkpoint_id, dir.path(), true)
+            .unwrap_err();
+        assert!(
+            ancestor_error.to_string().contains("outside the workspace"),
+            "{ancestor_error:?}"
+        );
+        assert!(workspace.exists());
+
+        let metadata_view = workspace.join(".shadox").join("view");
+        let metadata_error = store
+            .materialize(&checkpoint.checkpoint_id, &metadata_view, true)
+            .unwrap_err();
+        assert!(
+            metadata_error
+                .to_string()
+                .contains("inside shadox metadata"),
+            "{metadata_error:?}"
+        );
+        assert!(!metadata_view.exists());
+    }
+
+    #[test]
+    fn external_destination_rejects_missing_metadata_directory_path() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open_read_only(&workspace).unwrap();
+        let metadata_view = workspace.join(".shadox").join("view");
+
+        let error = store
+            .validate_external_destination(&metadata_view)
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("inside shadox metadata"),
+            "{error:?}"
+        );
+        assert!(!workspace.join(".shadox").exists());
+    }
+
+    #[test]
+    fn materialize_uses_normalized_external_destination() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let requested = workspace.join("..").join("outside").join("view");
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &requested, false)
+            .unwrap();
+
+        let expected = fs::canonicalize(outside.join("view")).unwrap();
+        assert_eq!(report.destination, expected);
+        assert_eq!(
+            fs::read_to_string(outside.join("view/a.txt")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn materialize_force_replaces_existing_file_destination() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        fs::write(&view, "not a directory").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        let error = store
+            .materialize(&checkpoint.checkpoint_id, &view, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error:?}");
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &view, true)
+            .unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert!(view.is_dir());
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn materialize_force_replaces_special_file_destination() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let view_c = CString::new(view.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::mkfifo(view_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &view, true)
+            .unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert!(view.is_dir());
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_force_replaces_dangling_symlink_destination() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        let view = dir.path().join("view");
+        let missing_target = outside.join("missing-target");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        symlink(&missing_target, &view).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+
+        let error = store
+            .materialize(&checkpoint.checkpoint_id, &view, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error:?}");
+        assert!(
+            fs::symlink_metadata(&view)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing_target.exists());
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &view, true)
+            .unwrap();
+
+        assert_eq!(report.restored_files, 1);
+        assert!(view.is_dir());
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+        assert!(!missing_target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_uses_canonical_destination_for_workspace_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        symlink(&outside, workspace.join("outside-link")).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let requested = workspace.join("outside-link").join("view");
+
+        let report = store
+            .materialize(&checkpoint.checkpoint_id, &requested, false)
+            .unwrap();
+
+        let expected = fs::canonicalize(outside.join("view")).unwrap();
+        assert_eq!(report.destination, expected);
+        assert_eq!(
+            fs::read_to_string(outside.join("view/a.txt")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn corrupted_checkpoint_paths_are_rejected_before_restore() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("safe.txt"), "safe").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let mut checkpoint = store
+            .create_checkpoint(Some("safe".to_string()), None, true)
+            .unwrap();
+        let object = store.store_bytes(b"escape").unwrap();
+        checkpoint.checkpoint_id = "ckpt_malicious".to_string();
+        checkpoint.entries.clear();
+        checkpoint.entries.insert(
+            "../escape.txt".to_string(),
+            WorkspaceEntry::File {
+                size: 6,
+                hash: object.clone(),
+                object,
+                readonly: false,
+            },
+        );
+        fs::write(
+            store.checkpoint_path(&checkpoint.checkpoint_id),
+            serde_json::to_string_pretty(&checkpoint).unwrap(),
+        )
+        .unwrap();
+
+        let rollback_error = store.rollback(&checkpoint.checkpoint_id).unwrap_err();
+        assert!(
+            rollback_error
+                .to_string()
+                .contains("stay inside the workspace"),
+            "{rollback_error:?}"
+        );
+        assert!(!dir.path().join("escape.txt").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.join("safe.txt")).unwrap(),
+            "safe"
+        );
+
+        let materialize_error = store
+            .materialize(&checkpoint.checkpoint_id, &view, true)
+            .unwrap_err();
+        assert!(
+            materialize_error
+                .to_string()
+                .contains("stay inside the workspace"),
+            "{materialize_error:?}"
+        );
+        assert!(!dir.path().join("escape.txt").exists());
+        assert!(!view.exists());
+    }
+
+    #[test]
+    fn store_file_ids_reject_path_components() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+
+        let checkpoint_error = store.rollback("../escape").unwrap_err();
+        assert!(
+            checkpoint_error
+                .to_string()
+                .contains("checkpoint id must be a safe file name"),
+            "{checkpoint_error:?}"
+        );
+
+        let journal_error = store.list_journal("../escape").unwrap_err();
+        assert!(
+            journal_error
+                .to_string()
+                .contains("journal run id must be a safe file name"),
+            "{journal_error:?}"
+        );
+
+        let operation_journal_error = store.list_operation_journal("../escape").unwrap_err();
+        assert!(
+            operation_journal_error
+                .to_string()
+                .contains("operation journal run id must be a safe file name"),
+            "{operation_journal_error:?}"
+        );
     }
 
     #[test]
@@ -1949,8 +5647,171 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.applied_events, 1);
+        assert!(
+            report.checkpoint_id.ends_with("_replay_1"),
+            "{}",
+            report.checkpoint_id
+        );
         assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "two");
         assert!(!view.join("b.txt").exists());
+    }
+
+    #[test]
+    fn replay_journal_until_seq_zero_materializes_base_only() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let report = store
+            .replay_journal(&run_id.to_string(), Some(0), None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 0);
+        assert_eq!(report.until_seq, Some(0));
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+        assert!(!view.join("b.txt").exists());
+    }
+
+    #[test]
+    fn replay_journal_until_ts_zero_materializes_base_only() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let report = store
+            .replay_journal(&run_id.to_string(), None, Some(0), &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 0);
+        assert_eq!(report.until_ts, Some(0));
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "one");
+        assert!(!view.join("b.txt").exists());
+    }
+
+    #[test]
+    fn replay_journal_until_timestamp_materializes_intermediate_state() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let journal_path = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&journal_path).unwrap();
+        let mut events = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        events[0]["ts"] = serde_json::json!(10);
+        events[1]["ts"] = serde_json::json!(20);
+        let contents = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&journal_path, format!("{contents}\n")).unwrap();
+
+        let report = store
+            .replay_journal(&run_id.to_string(), None, Some(10), &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(report.until_ts, Some(10));
+        assert!(
+            report.checkpoint_id.ends_with("_replay_ts_10"),
+            "{}",
+            report.checkpoint_id
+        );
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "two");
+        assert!(!view.join("b.txt").exists());
+
+        let seq_and_ts_view = dir.path().join("seq-and-ts-view");
+        let report = store
+            .replay_journal(
+                &run_id.to_string(),
+                Some(1),
+                Some(10),
+                &seq_and_ts_view,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(report.until_seq, Some(1));
+        assert_eq!(report.until_ts, Some(10));
+        assert!(
+            report.checkpoint_id.ends_with("_replay_1_ts_10"),
+            "{}",
+            report.checkpoint_id
+        );
+        assert_eq!(
+            fs::read_to_string(seq_and_ts_view.join("a.txt")).unwrap(),
+            "two"
+        );
+        assert!(!seq_and_ts_view.join("b.txt").exists());
+    }
+
+    #[test]
+    fn replay_journal_uses_normalized_external_destination() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let outcome = store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+        assert_eq!(outcome.changes.len(), 1);
+
+        let requested = workspace.join("..").join("outside").join("replay");
+        let report = store
+            .replay_journal(&run_id.to_string(), None, None, &requested, false)
+            .unwrap();
+
+        let expected = fs::canonicalize(outside.join("replay")).unwrap();
+        assert_eq!(report.destination, expected);
+        assert!(
+            report.checkpoint_id.ends_with("_replay_all"),
+            "{}",
+            report.checkpoint_id
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("replay/a.txt")).unwrap(),
+            "two"
+        );
     }
 
     #[test]
@@ -2021,6 +5882,756 @@ mod tests {
     }
 
     #[test]
+    fn operation_journal_replay_until_seq_zero_materializes_base_only() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store
+            .create_checkpoint(Some("base".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+
+        let view = dir.path().join("base-view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), Some(0), None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 0);
+        assert_eq!(report.until_seq, Some(0));
+        assert_eq!(
+            fs::read_to_string(view.join("a.txt")).unwrap(),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn operation_journal_replay_until_ts_zero_materializes_base_only() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store
+            .create_checkpoint(Some("base".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+
+        let view = dir.path().join("base-view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, Some(0), &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 0);
+        assert_eq!(report.until_ts, Some(0));
+        assert_eq!(
+            fs::read_to_string(view.join("a.txt")).unwrap(),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn operation_journal_write_replaces_directory_target() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateDir {
+                    path: "artifact".to_string(),
+                    mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "artifact", 0, b"payload")
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 2);
+        assert_eq!(
+            fs::read_to_string(view.join("artifact")).unwrap(),
+            "payload"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_write_updates_readonly_file_and_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+        let mut permissions = fs::metadata(workspace.join("a.txt")).unwrap().permissions();
+        permissions.set_mode(0o444);
+        fs::set_permissions(workspace.join("a.txt"), permissions).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::read_to_string(view.join("a.txt")).unwrap(),
+            "hello rustd"
+        );
+        assert_eq!(
+            fs::metadata(view.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_write_updates_write_only_created_file_and_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateFile {
+                    path: "write-only.log".to_string(),
+                    mode: Some(0o200),
+                },
+            )
+            .unwrap();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "write-only.log", 0, b"payload")
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 2);
+        let path = view.join("write-only.log");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o600);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "payload");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_truncate_updates_readonly_file_and_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+        let mut permissions = fs::metadata(workspace.join("a.txt")).unwrap().permissions();
+        permissions.set_mode(0o444);
+        fs::set_permissions(workspace.join("a.txt"), permissions).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Truncate {
+                    path: "a.txt".to_string(),
+                    len: 5,
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "hello");
+        assert_eq!(
+            fs::metadata(view.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_write_permission_restores_mode_when_retry_fails() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("readonly.txt");
+        fs::write(&path, "keep").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o444);
+        fs::set_permissions(&path, permissions).unwrap();
+        let attempts = Cell::new(0);
+
+        let error = with_temporary_write_permission(&path, || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "deny").into())
+            } else {
+                Err(std::io::Error::other("retry failed").into())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(attempts.get(), 2);
+        assert!(error.to_string().contains("retry failed"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_read_permission_restores_mode_when_operation_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("write-only.txt");
+        fs::write(&path, "keep").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o200);
+        fs::set_permissions(&path, permissions).unwrap();
+
+        let error = with_temporary_read_permission(&path, || {
+            Err::<Vec<u8>, _>(std::io::Error::other("read failed").into())
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("read failed"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o200
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_with_default_permissions_preserves_existing_parent_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let mut permissions = fs::metadata(&existing).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&existing, permissions).unwrap();
+
+        create_dir_all_with_default_permissions(&existing.join("child/grandchild")).unwrap();
+
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(existing.join("child"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+        assert_eq!(
+            fs::metadata(existing.join("child/grandchild"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+    }
+
+    #[test]
+    fn create_dir_all_with_default_permissions_rejects_file_parent() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file-parent");
+        fs::write(&file, "not a directory").unwrap();
+
+        let error = create_dir_all_with_default_permissions(&file.join("child")).unwrap_err();
+
+        assert!(error.to_string().contains("path is not a directory"));
+        assert!(!file.join("child").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_with_default_permissions_rejects_symlink_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let link = dir.path().join("link");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = create_dir_all_with_default_permissions(&link.join("child")).unwrap_err();
+
+        assert!(error.to_string().contains("path is not a directory"));
+        assert!(!outside.join("child").exists());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn operation_journal_new_files_use_stable_default_mode_after_process_umask() {
+        if let Some(root) = std::env::var_os(OPERATION_REPLAY_UMASK_CHILD_ENV) {
+            run_operation_replay_umask_child(Path::new(&root));
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("operation_journal_new_files_use_stable_default_mode_after_process_umask")
+            .arg("--nocapture")
+            .env(OPERATION_REPLAY_UMASK_CHILD_ENV, dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "child test failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_operation_replay_umask_child(root: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let previous = unsafe { libc::umask(0o077) };
+        let result = (|| {
+            let workspace = root.join("workspace");
+            let view = root.join("view");
+            fs::create_dir(&workspace)?;
+            let store = WorkspaceStore::open(&workspace)?;
+            let base = store.create_checkpoint(None, None, true)?;
+            let run_id = Uuid::new_v4();
+            store.append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateFile {
+                    path: "nested/created.txt".to_string(),
+                    mode: None,
+                },
+            )?;
+            store.append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateDir {
+                    path: "created-dir".to_string(),
+                    mode: None,
+                },
+            )?;
+            store.append_write_operation(
+                run_id,
+                base.checkpoint_id.clone(),
+                "write-parent/written.txt",
+                0,
+                b"payload",
+            )?;
+            store.append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Truncate {
+                    path: "truncate-parent/truncated.txt".to_string(),
+                    len: 4,
+                },
+            )?;
+
+            let report =
+                store.replay_operation_journal(&run_id.to_string(), None, None, &view, false)?;
+
+            assert_eq!(report.applied_events, 4);
+            for name in [
+                "nested/created.txt",
+                "write-parent/written.txt",
+                "truncate-parent/truncated.txt",
+            ] {
+                assert_eq!(
+                    fs::metadata(view.join(name))?.permissions().mode() & 0o777,
+                    0o666,
+                    "{name}"
+                );
+            }
+            for name in ["nested", "created-dir", "write-parent", "truncate-parent"] {
+                assert_eq!(
+                    fs::metadata(view.join(name))?.permissions().mode() & 0o777,
+                    0o777,
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(view.join("write-parent/written.txt"))?,
+                "payload"
+            );
+            assert_eq!(
+                fs::metadata(view.join("truncate-parent/truncated.txt"))?.len(),
+                4
+            );
+            anyhow::Ok(())
+        })();
+        unsafe {
+            libc::umask(previous);
+        }
+        result.unwrap();
+    }
+
+    #[test]
+    fn operation_journal_create_file_does_not_overwrite_existing_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("artifact"), "keep").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateFile {
+                    path: "artifact".to_string(),
+                    mode: None,
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let error = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read_to_string(view.join("artifact")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn operation_journal_create_file_does_not_replace_existing_directory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(workspace.join("artifact")).unwrap();
+        fs::write(workspace.join("artifact/child.txt"), "keep").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateFile {
+                    path: "artifact".to_string(),
+                    mode: None,
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let error = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            fs::read_to_string(view.join("artifact/child.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_create_file_replays_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateFile {
+                    path: "tool.sh".to_string(),
+                    mode: Some(0o754),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::metadata(view.join("tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o754
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_create_dir_replays_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateDir {
+                    path: "bin".to_string(),
+                    mode: Some(0o750),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::metadata(view.join("bin")).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
+    #[test]
+    fn operation_journal_create_dir_does_not_accept_existing_directory() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(workspace.join("artifact")).unwrap();
+        fs::write(workspace.join("artifact/child.txt"), "keep").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateDir {
+                    path: "artifact".to_string(),
+                    mode: Some(0o700),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let error = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            fs::read_to_string(view.join("artifact/child.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_fsync_accepts_write_only_created_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateFile {
+                    path: "write-only.log".to_string(),
+                    mode: Some(0o200),
+                },
+            )
+            .unwrap();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Fsync {
+                    path: "write-only.log".to_string(),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 2);
+        assert_eq!(
+            fs::metadata(view.join("write-only.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o200
+        );
+    }
+
+    #[test]
+    fn operation_journal_rename_replaces_existing_target() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "new").unwrap();
+        fs::write(workspace.join("b.txt"), "old").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::RenamePath {
+                    source_path: "a.txt".to_string(),
+                    path: "b.txt".to_string(),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert!(!view.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(view.join("b.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn operation_journal_rename_to_same_path_is_noop() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "same").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::RenamePath {
+                    source_path: "a.txt".to_string(),
+                    path: "a.txt".to_string(),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(fs::read_to_string(view.join("a.txt")).unwrap(), "same");
+    }
+
+    #[test]
     fn operation_journal_replays_until_timestamp() {
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -2057,6 +6668,160 @@ mod tests {
         assert_eq!(
             fs::read_to_string(view.join("a.txt")).unwrap(),
             "hello rustd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_chmod_replays_full_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("tool.sh"), "#!/bin/sh\n").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Chmod {
+                    path: "tool.sh".to_string(),
+                    readonly: false,
+                    mode: Some(0o755),
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::metadata(view.join("tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_chmod_without_mode_falls_back_to_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Chmod {
+                    path: "a.txt".to_string(),
+                    readonly: true,
+                    mode: None,
+                },
+            )
+            .unwrap();
+
+        let view = dir.path().join("view");
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::metadata(view.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
+            0
+        );
+    }
+
+    #[test]
+    fn operation_journal_replay_rejects_corrupt_write_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+        fs::write(store.object_path(&content_id(b"rust")), "xxxx").unwrap();
+
+        let error = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("corrupt object content"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(view.join("a.txt")).unwrap(),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn operation_journal_restore_until_seq_zero_leaves_workspace_clean() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id.clone(), "a.txt", 6, b"rust")
+            .unwrap();
+        fs::write(workspace.join("a.txt"), "local scratch").unwrap();
+        fs::write(workspace.join("extra.txt"), "remove me").unwrap();
+
+        let report = store
+            .restore_operation_journal(&run_id.to_string(), Some(0), None)
+            .unwrap();
+
+        assert_eq!(report.destination, store.root);
+        assert_eq!(report.base_checkpoint, base.checkpoint_id);
+        assert_eq!(report.until_seq, Some(0));
+        assert_eq!(report.applied_events, 0);
+        assert_eq!(
+            fs::read_to_string(store.root.join("a.txt")).unwrap(),
+            "hello world"
+        );
+        assert!(!store.root.join("extra.txt").exists());
+        let status = store.status().unwrap();
+        assert_eq!(status.head.as_deref(), Some(base.checkpoint_id.as_str()));
+        assert!(!status.dirty);
+        assert!(status.changes.is_empty());
+        assert_eq!(
+            store
+                .list_operation_journal(&run_id.to_string())
+                .unwrap()
+                .len(),
+            1
         );
     }
 
@@ -2100,6 +6865,314 @@ mod tests {
             "hello rustd"
         );
         assert!(!store.root.join("extra.txt").exists());
+        let status = store.status().unwrap();
+        assert_eq!(
+            status.head.as_deref(),
+            Some(report.base_checkpoint.as_str())
+        );
+        assert!(status.dirty);
+        assert_eq!(status.changes.len(), 1);
+        assert_eq!(status.changes[0].kind, WorkspaceChangeKind::Modified);
+        assert_eq!(status.changes[0].path, "a.txt");
+        assert_eq!(
+            store
+                .list_operation_journal(&run_id.to_string())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn operation_journal_restore_removes_untracked_special_file() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 0, b"restored")
+            .unwrap();
+        let fifo = workspace.join("events.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let report = store
+            .restore_operation_journal(&run_id.to_string(), None, None)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "restored"
+        );
+        assert!(!fifo.exists());
+        assert!(fs::symlink_metadata(&fifo).is_err());
+    }
+
+    #[test]
+    fn operation_journal_restore_cleans_temp_on_replay_failure() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+        fs::write(store.object_path(&content_id(b"rust")), "xxxx").unwrap();
+        fs::write(workspace.join("a.txt"), "current").unwrap();
+
+        let error = store
+            .restore_operation_journal(&run_id.to_string(), None, None)
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("corrupt object content"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "current"
+        );
+        assert_eq!(
+            fs::read_dir(store.store.join(RESTORE_DIR)).unwrap().count(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_restore_preserves_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id.clone(),
+                WorkspaceOperation::CreateDir {
+                    path: "private".to_string(),
+                    mode: Some(0o700),
+                },
+            )
+            .unwrap();
+        store
+            .append_write_operation(
+                run_id,
+                base.checkpoint_id,
+                "private/secret.txt",
+                0,
+                b"secret",
+            )
+            .unwrap();
+
+        let report = store
+            .restore_operation_journal(&run_id.to_string(), None, None)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 2);
+        assert_eq!(
+            fs::metadata(workspace.join("private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("private/secret.txt")).unwrap(),
+            "secret"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_restore_preserves_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("tool.sh"), "#!/bin/sh\n").unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Chmod {
+                    path: "tool.sh".to_string(),
+                    readonly: false,
+                    mode: Some(0o755),
+                },
+            )
+            .unwrap();
+
+        let report = store
+            .restore_operation_journal(&run_id.to_string(), None, None)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert_eq!(
+            fs::metadata(workspace.join("tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_journal_restore_replaces_symlink_parent_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "outside").unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "link/created.txt", 0, b"inside")
+            .unwrap();
+        symlink(&outside, workspace.join("link")).unwrap();
+
+        let report = store
+            .restore_operation_journal(&run_id.to_string(), None, None)
+            .unwrap();
+
+        assert_eq!(report.applied_events, 1);
+        assert!(fs::metadata(workspace.join("link")).unwrap().is_dir());
+        assert!(
+            !fs::symlink_metadata(workspace.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("link/created.txt")).unwrap(),
+            "inside"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!outside.join("created.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_rejects_source_symlink_without_following_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let destination_root = dir.path().join("destination");
+        let outside = dir.path().join("outside.txt");
+        fs::create_dir(&source_root).unwrap();
+        fs::create_dir(&destination_root).unwrap();
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, source_root.join("link.txt")).unwrap();
+
+        let error = copy_tree(&source_root, &destination_root, &source_root).unwrap_err();
+
+        assert!(error.to_string().contains("must not be a symlink"));
+        assert!(!destination_root.join("link.txt").exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+        assert!(
+            fs::symlink_metadata(source_root.join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_rejects_destination_symlink_parent_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let destination_root = dir.path().join("destination");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(source_root.join("link")).unwrap();
+        fs::write(source_root.join("link/file.txt"), "inside").unwrap();
+        fs::create_dir(&destination_root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, destination_root.join("link")).unwrap();
+
+        let error = copy_tree(&source_root, &destination_root, &source_root).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("restore path must not traverse symlink")
+        );
+        assert!(!outside.join("file.txt").exists());
+        assert!(
+            fs::symlink_metadata(destination_root.join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_tree_rejects_unsupported_source_file_type() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let source_root = dir.path().join("source");
+        let destination_root = dir.path().join("destination");
+        let fifo = source_root.join("events.fifo");
+        fs::create_dir(&source_root).unwrap();
+        fs::create_dir(&destination_root).unwrap();
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(
+            result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let error = copy_tree(&source_root, &destination_root, &source_root).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported restore source file type")
+        );
+        assert!(!destination_root.join("events.fifo").exists());
     }
 
     #[test]
@@ -2159,6 +7232,102 @@ mod tests {
     }
 
     #[test]
+    fn operation_recorder_finish_allows_noop_runs() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (recorder, base) = WorkspaceOperationRecorder::begin(&workspace, run_id).unwrap();
+        let outcome = recorder.finish(true).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+
+        assert_eq!(outcome.operation_count, 0);
+        assert_eq!(outcome.base_checkpoint, base.checkpoint_id);
+        assert!(outcome.committed);
+        assert_eq!(store.head().unwrap(), Some(outcome.checkpoint_after));
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+        assert!(
+            !store
+                .compacted_operation_journal_path(&run_id.to_string())
+                .exists()
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("a.txt")).unwrap(),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn operation_recorder_finish_does_not_advance_head_when_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let initial_store = WorkspaceStore::open(&workspace).unwrap();
+        let head = initial_store
+            .create_checkpoint(Some("head".to_string()), None, true)
+            .unwrap();
+        let head_id = head.checkpoint_id.clone();
+        let run_id = Uuid::new_v4();
+        let journal_path = initial_store.operation_journal_path(&run_id.to_string());
+        drop(initial_store);
+        let recorder =
+            WorkspaceOperationRecorder::from_checkpoint(&workspace, run_id, head_id.clone())
+                .unwrap();
+        recorder.record_write("a.txt", 6, b"rust").unwrap();
+        fs::write(workspace.join("a.txt"), "hello rustd").unwrap();
+        fs::write(&journal_path, "{}\n").unwrap();
+
+        let error = recorder.finish(true).unwrap_err();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse operation journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(head_id));
+        assert!(store.operation_journal_path(&run_id.to_string()).exists());
+        assert!(
+            !store
+                .compacted_operation_journal_path(&run_id.to_string())
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operation_recorder_finish_does_not_ignore_dangling_operation_journal_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (recorder, _) = WorkspaceOperationRecorder::begin(&workspace, run_id).unwrap();
+        let active = recorder.store.operation_journal_path(&run_id.to_string());
+        let compacted = recorder
+            .store
+            .compacted_operation_journal_path(&run_id.to_string());
+        symlink(workspace.join("missing-operation-journal-target"), &active).unwrap();
+
+        let error = recorder.finish(false).unwrap_err();
+
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:?}"
+        );
+        assert!(fs::symlink_metadata(&active).is_ok());
+        assert!(!compacted.exists());
+    }
+
+    #[test]
     fn operation_journal_rejects_paths_outside_workspace() {
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -2172,12 +7341,493 @@ mod tests {
                 base.checkpoint_id,
                 WorkspaceOperation::CreateFile {
                     path: "../escape.txt".to_string(),
+                    mode: None,
                 },
             )
             .unwrap_err();
 
         assert!(
             error.to_string().contains("stay inside the workspace"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn operation_journal_rejects_create_mode_with_file_type_bits() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+
+        let error = store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::CreateFile {
+                    path: "a.txt".to_string(),
+                    mode: Some(0o100755),
+                },
+            )
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("mode must only contain permission bits"),
+            "{error:?}"
+        );
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn operation_journal_rejects_chmod_mode_with_file_type_bits() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+
+        let error = store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Chmod {
+                    path: "a.txt".to_string(),
+                    readonly: false,
+                    mode: Some(0o100755),
+                },
+            )
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("mode must only contain permission bits"),
+            "{error:?}"
+        );
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn operation_journal_rejects_unsafe_base_checkpoint_before_append() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let run_id = Uuid::new_v4();
+
+        let error = store
+            .append_operation_event(
+                run_id,
+                "../escape",
+                WorkspaceOperation::CreateFile {
+                    path: "a.txt".to_string(),
+                    mode: None,
+                },
+            )
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("checkpoint id must be a safe file name"),
+            "{error:?}"
+        );
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn write_operation_rejects_unknown_base_before_storing_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let run_id = Uuid::new_v4();
+
+        let error = store
+            .append_write_operation(run_id, "ckpt_missing", "a.txt", 0, b"payload")
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to read checkpoint ckpt_missing"),
+            "{error:?}"
+        );
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+        assert_eq!(
+            fs::read_dir(store.store.join(OBJECT_DIR)).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn write_operation_rejects_invalid_path_before_storing_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+
+        let error = store
+            .append_write_operation(run_id, base.checkpoint_id, "../escape.txt", 0, b"payload")
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("stay inside the workspace"),
+            "{error:?}"
+        );
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+        assert_eq!(
+            fs::read_dir(store.store.join(OBJECT_DIR)).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn write_operation_rejects_base_mismatch_before_storing_object() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base_a = store
+            .create_checkpoint(Some("base-a".to_string()), None, true)
+            .unwrap();
+        let base_b = store
+            .create_checkpoint(Some("base-b".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_operation_event(
+                run_id,
+                base_a.checkpoint_id,
+                WorkspaceOperation::CreateFile {
+                    path: "a.txt".to_string(),
+                    mode: None,
+                },
+            )
+            .unwrap();
+
+        let error = store
+            .append_write_operation(run_id, base_b.checkpoint_id, "a.txt", 0, b"payload")
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("already uses base checkpoint"),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::read_dir(store.store.join(OBJECT_DIR)).unwrap().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn journal_read_rejects_corrupted_event_paths() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let path = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(text.lines().next().unwrap()).unwrap();
+        event["path"] = serde_json::json!("../escape.txt");
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let error = store.list_journal(&run_id.to_string()).unwrap_err();
+        assert!(error.to_string().contains("invalid journal"), "{error:?}");
+        assert!(
+            error.to_string().contains("stay inside the workspace"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn journal_read_rejects_non_contiguous_seq() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let path = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(text.lines().next().unwrap()).unwrap();
+        event["seq"] = serde_json::json!(2);
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let error = store.list_journal(&run_id.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("expected seq 1, found 2"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn journal_read_rejects_mixed_target_checkpoint() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let path = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut events = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        events[1]["target_checkpoint"] = serde_json::json!("ckpt_conflict");
+        let contents = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let error = store.list_journal(&run_id.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("target checkpoint mismatch"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn journal_read_rejects_decreasing_timestamp() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let path = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut events = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let first_ts = events[0]["ts"].as_u64().unwrap_or(1);
+        events[1]["ts"] = serde_json::json!(first_ts.saturating_sub(1));
+        let contents = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let error = store.list_journal(&run_id.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("timestamp went backwards"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn operation_journal_read_rejects_corrupted_event_paths() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+
+        let path = store.operation_journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(text.lines().next().unwrap()).unwrap();
+        event["path"] = serde_json::json!("../escape.txt");
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let error = store
+            .list_operation_journal(&run_id.to_string())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid operation journal"),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("stay inside the workspace"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn operation_journal_read_rejects_non_contiguous_seq() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap();
+
+        let path = store.operation_journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(text.lines().next().unwrap()).unwrap();
+        event["seq"] = serde_json::json!(2);
+        fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let error = store
+            .list_operation_journal(&run_id.to_string())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("expected seq 1, found 2"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn operation_journal_read_rejects_mixed_base_checkpoint() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id.clone(), "a.txt", 6, b"rust")
+            .unwrap();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Truncate {
+                    path: "a.txt".to_string(),
+                    len: 10,
+                },
+            )
+            .unwrap();
+
+        let path = store.operation_journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut events = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        events[1]["base_checkpoint"] = serde_json::json!("ckpt_conflict");
+        let contents = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let error = store
+            .list_operation_journal(&run_id.to_string())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("base checkpoint mismatch"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn operation_journal_read_rejects_decreasing_timestamp() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(run_id, base.checkpoint_id.clone(), "a.txt", 6, b"rust")
+            .unwrap();
+        store
+            .append_operation_event(
+                run_id,
+                base.checkpoint_id,
+                WorkspaceOperation::Truncate {
+                    path: "a.txt".to_string(),
+                    len: 10,
+                },
+            )
+            .unwrap();
+
+        let path = store.operation_journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&path).unwrap();
+        let mut events = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let first_ts = events[0]["ts"].as_u64().unwrap_or(1);
+        events[1]["ts"] = serde_json::json!(first_ts.saturating_sub(1));
+        let contents = events
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{contents}\n")).unwrap();
+
+        let error = store
+            .list_operation_journal(&run_id.to_string())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("timestamp went backwards"),
             "{error:?}"
         );
     }
@@ -2276,6 +7926,405 @@ mod tests {
     }
 
     #[test]
+    fn commit_does_not_advance_head_when_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let after = store
+            .create_checkpoint(Some("after".to_string()), Some(run_id), false)
+            .unwrap();
+        fs::write(store.journal_path(&run_id.to_string()), "{}\n").unwrap();
+
+        let error = store.commit_with_report(&after.checkpoint_id).unwrap_err();
+
+        assert!(
+            error.to_string().contains("failed to parse journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(store.journal_path(&run_id.to_string()).exists());
+        assert!(!store.compacted_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn commit_does_not_compact_journal_when_head_ref_is_unwritable() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let initial_store = WorkspaceStore::open(&workspace).unwrap();
+        initial_store
+            .create_checkpoint(Some("head".to_string()), None, true)
+            .unwrap();
+        drop(initial_store);
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let outcome = store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+        let active = store.journal_path(&run_id.to_string());
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::remove_file(store.head_path()).unwrap();
+        fs::create_dir(store.head_path()).unwrap();
+
+        let error = store
+            .commit_with_report(&outcome.checkpoint_after)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("workspace metadata head ref is not a regular file"),
+            "{error:?}"
+        );
+        assert!(active.exists());
+        assert!(!compacted.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_does_not_compact_journal_when_head_ref_is_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let initial_store = WorkspaceStore::open(&workspace).unwrap();
+        initial_store
+            .create_checkpoint(Some("head".to_string()), None, true)
+            .unwrap();
+        drop(initial_store);
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let outcome = store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+        let active = store.journal_path(&run_id.to_string());
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::remove_file(store.head_path()).unwrap();
+        symlink(workspace.join("missing-head-target"), store.head_path()).unwrap();
+
+        let error = store
+            .commit_with_report(&outcome.checkpoint_after)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("workspace metadata head ref is not a regular file"),
+            "{error:?}"
+        );
+        assert!(active.exists());
+        assert!(!compacted.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_rejects_dangling_checkpoint_symlink_as_invalid_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let dangling_id = "ckpt_dangling";
+        let checkpoint_path = store.checkpoint_path(dangling_id);
+        symlink(
+            workspace.join("missing-checkpoint-target"),
+            &checkpoint_path,
+        )
+        .unwrap();
+
+        let error = store.commit_with_report(dangling_id).unwrap_err();
+
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("unknown checkpoint"));
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(fs::symlink_metadata(&checkpoint_path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_journal_symlink_is_not_treated_as_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let after = store
+            .create_checkpoint(Some("after".to_string()), Some(run_id), false)
+            .unwrap();
+        let active = store.journal_path(&run_id.to_string());
+        symlink(workspace.join("missing-journal-target"), &active).unwrap();
+
+        let list_error = store.list_journal(&run_id.to_string()).unwrap_err();
+        assert!(
+            list_error.to_string().contains("not a regular file"),
+            "{list_error:?}"
+        );
+
+        let commit_error = store.commit_with_report(&after.checkpoint_id).unwrap_err();
+
+        assert!(
+            commit_error.to_string().contains("not a regular file"),
+            "{commit_error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(fs::symlink_metadata(&active).is_ok());
+        assert!(!store.compacted_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn checkpoint_create_report_does_not_advance_head_when_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(store.journal_path(&run_id.to_string()), "{}\n").unwrap();
+
+        let error = store
+            .create_checkpoint_with_commit_report(Some("after".to_string()), Some(run_id))
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("failed to parse journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(store.journal_path(&run_id.to_string()).exists());
+        assert!(!store.compacted_journal_path(&run_id.to_string()).exists());
+    }
+
+    #[test]
+    fn commit_does_not_advance_head_when_operation_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let after = store
+            .create_checkpoint(Some("after".to_string()), Some(run_id), false)
+            .unwrap();
+        fs::write(store.operation_journal_path(&run_id.to_string()), "{}\n").unwrap();
+
+        let error = store.commit_with_report(&after.checkpoint_id).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse operation journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(store.operation_journal_path(&run_id.to_string()).exists());
+        assert!(
+            !store
+                .compacted_operation_journal_path(&run_id.to_string())
+                .exists()
+        );
+    }
+
+    #[test]
+    fn commit_does_not_advance_head_when_compacted_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let after = store
+            .create_checkpoint(Some("after".to_string()), Some(run_id), false)
+            .unwrap();
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::create_dir_all(compacted.parent().unwrap()).unwrap();
+        fs::write(&compacted, "{}\n").unwrap();
+
+        let error = store.commit_with_report(&after.checkpoint_id).unwrap_err();
+
+        assert!(
+            error.to_string().contains("failed to parse journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(!store.journal_path(&run_id.to_string()).exists());
+        assert!(compacted.exists());
+    }
+
+    #[test]
+    fn commit_does_not_advance_head_when_compacted_operation_journal_validation_fails() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let before = store
+            .create_checkpoint(Some("before".to_string()), None, true)
+            .unwrap();
+        let run_id = Uuid::new_v4();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let after = store
+            .create_checkpoint(Some("after".to_string()), Some(run_id), false)
+            .unwrap();
+        let compacted = store.compacted_operation_journal_path(&run_id.to_string());
+        fs::create_dir_all(compacted.parent().unwrap()).unwrap();
+        fs::write(&compacted, "{}\n").unwrap();
+
+        let error = store.commit_with_report(&after.checkpoint_id).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to parse operation journal"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(before.checkpoint_id));
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+        assert!(compacted.exists());
+    }
+
+    #[test]
+    fn commit_does_not_overwrite_conflicting_compacted_journal() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let initial_store = WorkspaceStore::open(&workspace).unwrap();
+        let head = initial_store
+            .create_checkpoint(Some("head".to_string()), None, true)
+            .unwrap();
+        drop(initial_store);
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let outcome = store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let active = store.journal_path(&run_id.to_string());
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::create_dir_all(compacted.parent().unwrap()).unwrap();
+        let compacted_contents = fs::read(&active).unwrap();
+        fs::write(&compacted, &compacted_contents).unwrap();
+
+        let active_text = fs::read_to_string(&active).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(active_text.lines().next().unwrap()).unwrap();
+        event["path"] = serde_json::json!("conflicting.txt");
+        fs::write(
+            &active,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let error = store
+            .commit_with_report(&outcome.checkpoint_after)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("active and compacted journal conflict"),
+            "{error:?}"
+        );
+        assert_eq!(store.head().unwrap(), Some(head.checkpoint_id));
+        assert!(active.exists());
+        assert!(compacted.exists());
+        assert_eq!(fs::read(&compacted).unwrap(), compacted_contents);
+    }
+
+    #[test]
+    fn verify_reports_conflicting_active_and_compacted_journal() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+
+        let active = store.journal_path(&run_id.to_string());
+        let compacted = store.compacted_journal_path(&run_id.to_string());
+        fs::create_dir_all(compacted.parent().unwrap()).unwrap();
+        let compacted_contents = fs::read(&active).unwrap();
+        fs::write(&compacted, &compacted_contents).unwrap();
+
+        let active_text = fs::read_to_string(&active).unwrap();
+        let mut event =
+            serde_json::from_str::<serde_json::Value>(active_text.lines().next().unwrap()).unwrap();
+        event["path"] = serde_json::json!("conflicting.txt");
+        fs::write(
+            &active,
+            format!("{}\n", serde_json::to_string(&event).unwrap()),
+        )
+        .unwrap();
+
+        let verify = store.verify().unwrap();
+
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_journals.len(), 1);
+        assert!(
+            verify.invalid_journals[0].contains("conflict"),
+            "{verify:?}"
+        );
+        assert!(verify.invalid_checkpoints.is_empty());
+        assert!(verify.invalid_refs.is_empty());
+    }
+
+    #[test]
     fn transaction_helper_finishes_and_commits_workspace_run() {
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
@@ -2305,5 +8354,33 @@ mod tests {
             store.compacted_journal_path(&run_id.to_string())
         );
         assert_eq!(store.list_journal(&run_id.to_string()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transaction_helper_rolls_back_failed_run_and_restores_head() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (transaction, before) = WorkspaceTransaction::begin(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "bad").unwrap();
+
+        let outcome = transaction.finish(false, true, false).unwrap();
+        let store = WorkspaceStore::open(&workspace).unwrap();
+
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
+        assert!(!outcome.committed);
+        assert!(outcome.rolled_back);
+        assert_eq!(outcome.checkpoint_before, before.checkpoint_id);
+        assert_ne!(outcome.checkpoint_before, outcome.checkpoint_after);
+        assert_eq!(
+            outcome.rollback.as_ref().unwrap().checkpoint_id,
+            outcome.checkpoint_before
+        );
+        assert_eq!(store.head().unwrap(), Some(outcome.checkpoint_before));
+        assert!(store.journal_path(&run_id.to_string()).exists());
+        assert!(!store.compacted_journal_path(&run_id.to_string()).exists());
     }
 }
