@@ -3,8 +3,9 @@
 use crate::versioned_fs::WorkspaceOperationRecorder;
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock, ReplyOpen, ReplyWrite, ReplyXattr, Request,
+    TimeOrNow, WriteFlags,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -330,6 +331,91 @@ impl Filesystem for RecordingFuse {
                 })
             });
         reply_from_unit(result, reply);
+    }
+
+    fn symlink(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _link_name: &OsStr,
+        _target: &Path,
+        reply: ReplyEntry,
+    ) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn link(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn setxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn getxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _size: u32,
+        reply: ReplyXattr,
+    ) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn getlk(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        _start: u64,
+        _end: u64,
+        _typ: i32,
+        _pid: u32,
+        reply: ReplyLock,
+    ) {
+        reply.error(unsupported_posix_errno());
+    }
+
+    fn setlk(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        _start: u64,
+        _end: u64,
+        _typ: i32,
+        _pid: u32,
+        _sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(unsupported_posix_errno());
     }
 
     fn setattr(
@@ -767,6 +853,10 @@ fn relative_to_string(path: &Path) -> String {
         .join("/")
 }
 
+fn unsupported_posix_errno() -> Errno {
+    Errno::from_i32(libc::EOPNOTSUPP)
+}
+
 fn errno_for_error(error: &anyhow::Error) -> Errno {
     if let Some(error) = error.downcast_ref::<std::io::Error>() {
         return errno_for_io_error(error);
@@ -922,6 +1012,11 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_posix_errno_uses_eopnotsupp() {
+        assert_eq!(unsupported_posix_errno().code(), libc::EOPNOTSUPP);
+    }
+
+    #[test]
     fn create_new_regular_file_no_follow_rejects_symlink_leaf() {
         let dir = tempdir().unwrap();
         let outside = dir.path().join("outside.txt");
@@ -1055,6 +1150,19 @@ mod tests {
     }
 
     #[test]
+    fn open_regular_file_for_read_rejects_symlink_leaf() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = open_regular_file_for_read(&link).unwrap_err();
+
+        assert!(error.to_string().contains("symlinks are not exposed"));
+    }
+
+    #[test]
     fn sync_regular_file_no_follow_accepts_write_only_file() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("write-only.txt");
@@ -1170,6 +1278,38 @@ mod tests {
     }
 
     #[test]
+    fn remove_empty_directory_no_follow_rejects_symlink_leaf() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let link = dir.path().join("link");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = remove_empty_directory_no_follow(&link).unwrap_err();
+
+        assert!(error.to_string().contains("symlinks are not exposed"));
+        assert!(outside.is_dir());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn remove_empty_directory_no_follow_rejects_regular_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        fs::write(&file, "payload").unwrap();
+
+        let error = remove_empty_directory_no_follow(&file).unwrap_err();
+
+        assert!(error.to_string().contains("path is not a directory"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "payload");
+    }
+
+    #[test]
     fn remove_regular_file_no_follow_rejects_symlink_leaf() {
         let dir = tempdir().unwrap();
         let outside = dir.path().join("outside.txt");
@@ -1203,6 +1343,49 @@ mod tests {
         assert!(error.to_string().contains("symlinks are not exposed"));
         assert_eq!(
             fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "outside"
+        );
+    }
+
+    #[test]
+    fn rename_path_no_follow_rejects_symlink_source_leaf() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        let link = dir.path().join("link.txt");
+        let target = dir.path().join("target.txt");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = rename_path_no_follow(&link, &target, RenameFlags::empty()).unwrap_err();
+
+        assert!(error.to_string().contains("symlinks are not exposed"));
+        assert!(!target.exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn rename_path_no_follow_rejects_symlink_source_ancestor() {
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let link = dir.path().join("link");
+        let target = dir.path().join("target.txt");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("source.txt"), "outside").unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let error = rename_path_no_follow(&link.join("source.txt"), &target, RenameFlags::empty())
+            .unwrap_err();
+
+        assert!(error.to_string().contains("symlinks are not exposed"));
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("source.txt")).unwrap(),
             "outside"
         );
     }

@@ -122,7 +122,9 @@ enum FsCommand {
     Commit(FsCommitArgs),
     Log(FsWorkspaceArgs),
     Verify(FsWorkspaceArgs),
+    Repair(FsWorkspaceArgs),
     Gc(FsWorkspaceArgs),
+    Prune(FsPruneArgs),
     Materialize(FsMaterializeArgs),
     Status(FsWorkspaceArgs),
     Replay(FsReplayArgs),
@@ -169,6 +171,14 @@ struct FsCommitArgs {
     checkpoint: String,
     #[arg(long, default_value = ".")]
     workspace: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct FsPruneArgs {
+    #[arg(long, default_value = ".")]
+    workspace: PathBuf,
+    #[arg(long)]
+    keep_last: usize,
 }
 
 #[derive(Debug, Args)]
@@ -403,9 +413,19 @@ fn run_fs_command(args: FsArgs) -> anyhow::Result<()> {
             let report = store.verify()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        FsCommand::Repair(args) => {
+            let store = WorkspaceStore::open(args.workspace)?;
+            let report = store.repair()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         FsCommand::Gc(args) => {
             let store = WorkspaceStore::open(args.workspace)?;
             let report = store.gc()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        FsCommand::Prune(args) => {
+            let store = WorkspaceStore::open(args.workspace)?;
+            let report = store.prune_checkpoints(args.keep_last)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         FsCommand::Materialize(args) => {

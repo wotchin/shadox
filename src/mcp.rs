@@ -110,11 +110,33 @@ static TOOL_DEFINITIONS: LazyLock<Value> = LazyLock::new(|| {
             "inputSchema": workspace_schema()
         },
         {
+            "name": "shadox.fs_repair",
+            "title": "Repair Workspace Store",
+            "description": "Repair recoverable versioned workspace metadata, journal, and object integrity issues.",
+            "annotations": mutating_annotations(true, false, false),
+            "inputSchema": workspace_schema()
+        },
+        {
             "name": "shadox.fs_gc",
             "title": "Garbage Collect Workspace Store",
             "description": "Remove unreferenced workspace objects from the versioned store.",
             "annotations": mutating_annotations(true, false, false),
             "inputSchema": workspace_schema()
+        },
+        {
+            "name": "shadox.fs_prune",
+            "title": "Prune Workspace Checkpoints",
+            "description": "Retain the newest workspace checkpoints, rewrite retained parent links, and garbage collect unreferenced objects.",
+            "annotations": mutating_annotations(true, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "default": "." },
+                    "keep_last": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["keep_last"],
+                "additionalProperties": false
+            }
         },
         {
             "name": "shadox.fs_journal",
@@ -535,9 +557,20 @@ fn call_tool(config: &McpServerConfig<'_>, params: Option<&Value>) -> anyhow::Re
             let store = WorkspaceStore::open_read_only(workspace_arg(arguments))?;
             Ok(tool_json_result(&serde_json::to_value(store.verify()?)?))
         }
+        "shadox.fs_repair" => {
+            let store = WorkspaceStore::open(workspace_arg(arguments))?;
+            Ok(tool_json_result(&serde_json::to_value(store.repair()?)?))
+        }
         "shadox.fs_gc" => {
             let store = WorkspaceStore::open(workspace_arg(arguments))?;
             Ok(tool_json_result(&serde_json::to_value(store.gc()?)?))
+        }
+        "shadox.fs_prune" => {
+            let keep_last = required_usize(arguments, "keep_last")?;
+            let store = WorkspaceStore::open(workspace_arg(arguments))?;
+            Ok(tool_json_result(&serde_json::to_value(
+                store.prune_checkpoints(keep_last)?,
+            )?))
         }
         "shadox.fs_journal" => {
             let run_id = required_str(arguments, "run_id")?;
@@ -986,6 +1019,10 @@ fn required_path(arguments: &Value, key: &str) -> anyhow::Result<PathBuf> {
 
 fn required_str<'a>(arguments: &'a Value, key: &str) -> anyhow::Result<&'a str> {
     optional_str(arguments, key).with_context(|| format!("missing {key}"))
+}
+
+fn required_usize(arguments: &Value, key: &str) -> anyhow::Result<usize> {
+    optional_usize(arguments, key)?.with_context(|| format!("missing {key}"))
 }
 
 fn optional_str<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {

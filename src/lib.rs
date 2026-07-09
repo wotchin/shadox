@@ -24,6 +24,6 @@ pub use versioned_fs::{
     WorkspaceDiff, WorkspaceGcReport, WorkspaceInitReport, WorkspaceJournalEvent,
     WorkspaceJournalOp, WorkspaceMaterializeReport, WorkspaceOperation, WorkspaceOperationEvent,
     WorkspaceOperationRecorder, WorkspaceOperationRecorderOutcome, WorkspaceOperationReplayReport,
-    WorkspaceReplayReport, WorkspaceStatusReport, WorkspaceStore, WorkspaceTransaction,
-    WorkspaceVerifyReport,
+    WorkspacePruneReport, WorkspaceRepairReport, WorkspaceReplayReport, WorkspaceStatusReport,
+    WorkspaceStore, WorkspaceTransaction, WorkspaceVerifyReport,
 };

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Write};
 use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -257,6 +257,8 @@ fn mcp_stdio_initializes_and_lists_tools() {
             "shadox.fs_op_journal",
             "shadox.fs_op_replay",
             "shadox.fs_op_restore",
+            "shadox.fs_prune",
+            "shadox.fs_repair",
             "shadox.fs_replay",
             "shadox.fs_rollback",
             "shadox.fs_status",
@@ -1239,6 +1241,31 @@ fn fs_checkpoint_without_source_run_uses_stable_envelope() {
 }
 
 #[test]
+fn fs_checkpoint_reports_workspace_lock_from_competing_process() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let _store = WorkspaceStore::open(dir.path()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "checkpoint",
+            dir.path().to_str().unwrap(),
+            "--message",
+            "locked",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("workspace is already locked"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn fs_checkpoint_source_run_reports_compaction_once() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one").unwrap();
@@ -1290,6 +1317,96 @@ fn fs_checkpoint_source_run_reports_compaction_once() {
 
     let store = WorkspaceStore::open(dir.path()).unwrap();
     assert_eq!(store.head().unwrap().as_deref(), Some(checkpoint_id));
+}
+
+#[test]
+fn fs_repair_recovers_missing_object_from_workspace() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let store = WorkspaceStore::open(dir.path()).unwrap();
+    store
+        .create_checkpoint(Some("base".to_string()), None, true)
+        .unwrap();
+    let object = content_id(b"one");
+    let object_path = dir.path().join(".shadox/fs/objects").join(&object);
+    std::fs::remove_file(&object_path).unwrap();
+    drop(store);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args(["fs", "repair", dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["repaired"], true);
+    assert_eq!(value["verify_before"]["ok"], false);
+    assert_eq!(value["verify_after"]["ok"], true);
+    assert_eq!(value["recovered_objects"][0], object);
+    assert_eq!(std::fs::read(&object_path).unwrap(), b"one");
+}
+
+#[test]
+fn fs_prune_keeps_latest_checkpoint_and_reclaims_objects() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let store = WorkspaceStore::open(dir.path()).unwrap();
+    let first = store
+        .create_checkpoint(Some("first".to_string()), None, true)
+        .unwrap();
+    while current_millis() <= first.created_at {
+        thread::sleep(Duration::from_millis(1));
+    }
+    std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+    let second = store
+        .create_checkpoint(Some("second".to_string()), None, true)
+        .unwrap();
+    drop(store);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "prune",
+            "--workspace",
+            dir.path().to_str().unwrap(),
+            "--keep-last",
+            "1",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["keep_last"], 1);
+    assert_eq!(value["retained_checkpoints"][0], second.checkpoint_id);
+    assert!(
+        value["removed_checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|checkpoint| checkpoint.as_str() == Some(first.checkpoint_id.as_str()))
+    );
+    assert_eq!(value["gc"]["removed_objects"], 1);
+    assert!(
+        !dir.path()
+            .join(".shadox/fs/objects")
+            .join(content_id(b"one"))
+            .exists()
+    );
+    assert!(
+        dir.path()
+            .join(".shadox/fs/objects")
+            .join(content_id(b"two"))
+            .exists()
+    );
 }
 
 #[test]
@@ -2132,6 +2249,47 @@ fn mcp_stdio_lists_diffs_and_verifies_workspace_checkpoints() {
         1
     );
 
+    call_mcp_tool(
+        &mut stdin,
+        7,
+        "shadox.fs_repair",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy()
+        }),
+    );
+    let repair_response = read_json_line(&mut reader);
+    let repair = &repair_response["result"]["structuredContent"];
+    assert_eq!(repair_response["result"]["isError"], false);
+    assert_eq!(repair["repaired"], true);
+    assert_eq!(repair["verify_before"]["ok"], false);
+    assert_eq!(repair["verify_after"]["ok"], true);
+    assert!(
+        repair["removed_checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str() == Some("checkpoints/ckpt_invalid.json"))
+    );
+
+    call_mcp_tool(
+        &mut stdin,
+        8,
+        "shadox.fs_verify",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy()
+        }),
+    );
+    let repaired_verify_response = read_json_line(&mut reader);
+    let repaired_verify = &repaired_verify_response["result"]["structuredContent"];
+    assert_eq!(repaired_verify_response["result"]["isError"], false);
+    assert_eq!(repaired_verify["ok"], true);
+    assert!(
+        repaired_verify["invalid_checkpoints"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
     close_mcp(child, stdin);
 }
 
@@ -2269,6 +2427,68 @@ fn mcp_stdio_commits_checkpoint_as_workspace_head() {
     let status = &status_response["result"]["structuredContent"];
     assert_eq!(status["head"].as_str(), Some(candidate_id.as_str()));
     assert_eq!(status["dirty"], false);
+
+    close_mcp(child, stdin);
+}
+
+#[test]
+fn mcp_stdio_prunes_workspace_checkpoints() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "one").unwrap();
+    let store = WorkspaceStore::open(dir.path()).unwrap();
+    let first = store
+        .create_checkpoint(Some("first".to_string()), None, true)
+        .unwrap();
+    while current_millis() <= first.created_at {
+        thread::sleep(Duration::from_millis(1));
+    }
+    std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+    let second = store
+        .create_checkpoint(Some("second".to_string()), None, true)
+        .unwrap();
+    drop(store);
+
+    let mut child = spawn_mcp();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    initialize_mcp(&mut stdin, &mut reader);
+    call_mcp_tool(
+        &mut stdin,
+        2,
+        "shadox.fs_prune",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy(),
+            "keep_last": 1
+        }),
+    );
+
+    let response = read_json_line(&mut reader);
+    let report = &response["result"]["structuredContent"];
+    assert_eq!(response["result"]["isError"], false);
+    assert_eq!(report["keep_last"], 1);
+    assert_eq!(report["retained_checkpoints"][0], second.checkpoint_id);
+    assert!(
+        report["removed_checkpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|checkpoint| checkpoint.as_str() == Some(first.checkpoint_id.as_str()))
+    );
+    assert_eq!(report["gc"]["removed_objects"], 1);
+
+    call_mcp_tool(
+        &mut stdin,
+        3,
+        "shadox.fs_verify",
+        serde_json::json!({
+            "workspace": dir.path().to_string_lossy()
+        }),
+    );
+    let verify_response = read_json_line(&mut reader);
+    assert_eq!(verify_response["result"]["isError"], false);
+    assert_eq!(verify_response["result"]["structuredContent"]["ok"], true);
 
     close_mcp(child, stdin);
 }
@@ -2781,6 +3001,13 @@ fn content_id(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+fn current_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
 }
 
 fn wait_for_child(child: &mut std::process::Child, timeout: Duration) -> std::process::ExitStatus {

@@ -3,6 +3,10 @@ use anyhow::Context;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -23,6 +27,26 @@ const LOCK_FILE: &str = "lock";
 const IGNORED_DIRS: &[&str] = &[".git", ".shadox", "target", "node_modules"];
 const FS_JOURNAL_SCHEMA_VERSION: u32 = 1;
 const FS_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicWriteFault {
+    AfterTempSync,
+    AfterInstallBeforeParentSync,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AtomicWriteFaultSpec {
+    phase: AtomicWriteFault,
+    path_fragment: Option<&'static str>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ATOMIC_WRITE_FAULTS: RefCell<VecDeque<AtomicWriteFaultSpec>> =
+        const { RefCell::new(VecDeque::new()) };
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceCheckpoint {
@@ -129,6 +153,41 @@ pub struct WorkspaceGcReport {
     pub referenced_objects: usize,
     pub removed_objects: usize,
     pub removed_bytes: u64,
+    pub removed_invalid_objects: usize,
+    pub removed_temp_files: usize,
+    pub removed_temp_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePruneReport {
+    pub keep_last: usize,
+    #[serde(default)]
+    pub retained_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub removed_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub rewritten_checkpoints: Vec<String>,
+    pub gc: WorkspaceGcReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceRepairReport {
+    pub repaired: bool,
+    pub verify_before: WorkspaceVerifyReport,
+    pub verify_after: WorkspaceVerifyReport,
+    #[serde(default)]
+    pub rewritten_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub removed_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub recovered_objects: Vec<String>,
+    #[serde(default)]
+    pub rewritten_journals: Vec<String>,
+    #[serde(default)]
+    pub removed_journals: Vec<String>,
+    pub repaired_head: Option<String>,
+    pub cleared_head: bool,
+    pub gc: WorkspaceGcReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1287,12 +1346,150 @@ impl WorkspaceStore {
         })
     }
 
+    pub fn repair(&self) -> anyhow::Result<WorkspaceRepairReport> {
+        self.ensure_mutable()?;
+        let verify_before = self.verify()?;
+        let mut rewritten_checkpoints = BTreeSet::new();
+        let mut removed_checkpoints = BTreeSet::new();
+        let mut recovered_objects = BTreeSet::new();
+        let mut rewritten_journals = BTreeSet::new();
+        let mut removed_journals = BTreeSet::new();
+        let mut repaired_head = None;
+        let mut cleared_head = false;
+
+        let mut checkpoints =
+            self.repair_checkpoint_files(&mut removed_checkpoints, &mut rewritten_checkpoints)?;
+        self.repair_checkpoint_parent_chains(&mut checkpoints, &mut rewritten_checkpoints)?;
+        self.repair_checkpoint_sizes(&mut checkpoints, &mut rewritten_checkpoints)?;
+
+        let mut needed_objects = referenced_objects(&checkpoints);
+        needed_objects.extend(self.operation_journal_write_objects_for_repair()?);
+        self.recover_objects_from_workspace(&needed_objects, &mut recovered_objects)?;
+
+        self.remove_unrestorable_checkpoints(&mut checkpoints, &mut removed_checkpoints)?;
+        self.repair_checkpoint_parent_chains(&mut checkpoints, &mut rewritten_checkpoints)?;
+        self.repair_head_ref(&checkpoints, &mut repaired_head, &mut cleared_head)?;
+
+        let checkpoint_ids = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.checkpoint_id.as_str())
+            .collect::<BTreeSet<_>>();
+        self.repair_journal_directory(
+            JOURNAL_DIR,
+            JournalKind::Run,
+            &checkpoint_ids,
+            &mut rewritten_journals,
+            &mut removed_journals,
+        )?;
+        self.repair_journal_directory(
+            OPERATION_JOURNAL_DIR,
+            JournalKind::Operation,
+            &checkpoint_ids,
+            &mut rewritten_journals,
+            &mut removed_journals,
+        )?;
+
+        let gc = self.gc()?;
+        let verify_after = self.verify()?;
+        let repaired = !rewritten_checkpoints.is_empty()
+            || !removed_checkpoints.is_empty()
+            || !recovered_objects.is_empty()
+            || !rewritten_journals.is_empty()
+            || !removed_journals.is_empty()
+            || repaired_head.is_some()
+            || cleared_head
+            || gc.removed_objects > 0
+            || gc.removed_invalid_objects > 0
+            || gc.removed_temp_files > 0;
+
+        Ok(WorkspaceRepairReport {
+            repaired,
+            verify_before,
+            verify_after,
+            rewritten_checkpoints: rewritten_checkpoints.into_iter().collect(),
+            removed_checkpoints: removed_checkpoints.into_iter().collect(),
+            recovered_objects: recovered_objects.into_iter().collect(),
+            rewritten_journals: rewritten_journals.into_iter().collect(),
+            removed_journals: removed_journals.into_iter().collect(),
+            repaired_head,
+            cleared_head,
+            gc,
+        })
+    }
+
+    pub fn prune_checkpoints(&self, keep_last: usize) -> anyhow::Result<WorkspacePruneReport> {
+        self.ensure_mutable()?;
+        if keep_last == 0 {
+            return Err(anyhow::anyhow!("keep_last must be greater than 0"));
+        }
+        let verify = self.verify()?;
+        if !verify.ok {
+            return Err(anyhow::anyhow!(
+                "workspace store must pass verify before pruning; run shadox fs repair first"
+            ));
+        }
+
+        let mut checkpoints = self.load_all_checkpoints()?;
+        checkpoints.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.checkpoint_id.cmp(&right.checkpoint_id))
+        });
+        let parent_by_id = checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.checkpoint_id.clone(), checkpoint.parent.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut retain_ids = checkpoints
+            .iter()
+            .rev()
+            .take(keep_last)
+            .map(|checkpoint| checkpoint.checkpoint_id.clone())
+            .collect::<BTreeSet<_>>();
+        if let Some(head) = self.head()? {
+            retain_ids.insert(head);
+        }
+
+        let mut retained_checkpoints = Vec::new();
+        let mut removed_checkpoints = Vec::new();
+        let mut rewritten_checkpoints = Vec::new();
+        for mut checkpoint in checkpoints {
+            if !retain_ids.contains(&checkpoint.checkpoint_id) {
+                let path = self.checkpoint_path(&checkpoint.checkpoint_id);
+                self.remove_metadata_path(&path)?;
+                removed_checkpoints.push(checkpoint.checkpoint_id);
+                continue;
+            }
+
+            let repaired_parent =
+                nearest_retained_parent(&checkpoint.checkpoint_id, &parent_by_id, &retain_ids);
+            if checkpoint.parent != repaired_parent {
+                checkpoint.parent = repaired_parent;
+                self.write_checkpoint(&checkpoint)?;
+                rewritten_checkpoints.push(checkpoint.checkpoint_id.clone());
+            }
+            retained_checkpoints.push(checkpoint.checkpoint_id);
+        }
+        retained_checkpoints.sort();
+        removed_checkpoints.sort();
+        rewritten_checkpoints.sort();
+
+        let gc = self.gc()?;
+        Ok(WorkspacePruneReport {
+            keep_last,
+            retained_checkpoints,
+            removed_checkpoints,
+            rewritten_checkpoints,
+            gc,
+        })
+    }
+
     pub fn gc(&self) -> anyhow::Result<WorkspaceGcReport> {
         self.ensure_mutable()?;
         let checkpoints = self.load_all_checkpoints()?;
         let referenced = referenced_objects(&checkpoints);
         let mut removed_objects = 0;
         let mut removed_bytes = 0;
+        let mut removed_invalid_objects = 0;
 
         for entry in fs::read_dir(self.store.join(OBJECT_DIR))? {
             let entry = entry?;
@@ -1305,6 +1502,13 @@ impl WorkspaceStore {
                 continue;
             };
             if validate_content_id(name).is_err() {
+                if is_shadox_temp_file_name(name) {
+                    continue;
+                }
+                let len = metadata.len();
+                fs::remove_file(path)?;
+                removed_invalid_objects += 1;
+                removed_bytes += len;
                 continue;
             }
             if referenced.contains(name) {
@@ -1315,11 +1519,15 @@ impl WorkspaceStore {
             removed_objects += 1;
             removed_bytes += len;
         }
+        let (removed_temp_files, removed_temp_bytes) = self.remove_stale_temp_files()?;
 
         Ok(WorkspaceGcReport {
             referenced_objects: referenced.len(),
             removed_objects,
             removed_bytes,
+            removed_invalid_objects,
+            removed_temp_files,
+            removed_temp_bytes,
         })
     }
 
@@ -2291,6 +2499,590 @@ impl WorkspaceStore {
         Ok(destination)
     }
 
+    fn repair_checkpoint_files(
+        &self,
+        removed_checkpoints: &mut BTreeSet<String>,
+        rewritten_checkpoints: &mut BTreeSet<String>,
+    ) -> anyhow::Result<Vec<WorkspaceCheckpoint>> {
+        let mut checkpoints = Vec::new();
+        let checkpoint_dir = self.store.join(CHECKPOINT_DIR);
+        let entries = match fs::read_dir(&checkpoint_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(checkpoints),
+            Err(err) => return Err(err.into()),
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let label = self.store_relative_label(&path);
+            let checkpoint = match self.read_checkpoint_file_for_repair(&path) {
+                Ok(checkpoint) => checkpoint,
+                Err(_) => {
+                    self.remove_metadata_path(&path)?;
+                    removed_checkpoints.insert(label);
+                    continue;
+                }
+            };
+            checkpoints.push(checkpoint);
+        }
+
+        checkpoints.sort_by_key(|checkpoint| checkpoint.created_at);
+        self.repair_duplicate_checkpoint_ids(&mut checkpoints, removed_checkpoints)?;
+        self.repair_checkpoint_sizes(checkpoints.as_mut_slice(), rewritten_checkpoints)?;
+        Ok(checkpoints)
+    }
+
+    fn read_checkpoint_file_for_repair(&self, path: &Path) -> anyhow::Result<WorkspaceCheckpoint> {
+        let expected = checkpoint_file_stem(path)?;
+        let text = read_regular_file_to_string(path)?;
+        let checkpoint = serde_json::from_str::<WorkspaceCheckpoint>(&text)?;
+        validate_checkpoint(&checkpoint)?;
+        validate_checkpoint_file_id(expected, &checkpoint)?;
+        Ok(checkpoint)
+    }
+
+    fn repair_duplicate_checkpoint_ids(
+        &self,
+        checkpoints: &mut Vec<WorkspaceCheckpoint>,
+        removed_checkpoints: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let mut seen = BTreeSet::new();
+        let mut retained = Vec::new();
+        for checkpoint in checkpoints.drain(..) {
+            if seen.insert(checkpoint.checkpoint_id.clone()) {
+                retained.push(checkpoint);
+            } else {
+                let path = self.checkpoint_path(&checkpoint.checkpoint_id);
+                self.remove_metadata_path(&path)?;
+                removed_checkpoints.insert(self.store_relative_label(&path));
+            }
+        }
+        *checkpoints = retained;
+        Ok(())
+    }
+
+    fn repair_checkpoint_parent_chains(
+        &self,
+        checkpoints: &mut [WorkspaceCheckpoint],
+        rewritten_checkpoints: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let parent_by_id = checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.checkpoint_id.clone(), checkpoint.parent.clone()))
+            .collect::<BTreeMap<_, _>>();
+
+        for checkpoint in checkpoints {
+            let Some(parent) = checkpoint.parent.as_deref() else {
+                continue;
+            };
+            if checkpoint_parent_is_invalid(&checkpoint.checkpoint_id, parent, &parent_by_id) {
+                checkpoint.parent = None;
+                self.write_checkpoint(checkpoint)?;
+                rewritten_checkpoints.insert(checkpoint.checkpoint_id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_checkpoint_sizes(
+        &self,
+        checkpoints: &mut [WorkspaceCheckpoint],
+        rewritten_checkpoints: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        for checkpoint in checkpoints {
+            let mut changed = false;
+            for entry in checkpoint.entries.values_mut() {
+                let WorkspaceEntry::File { size, object, .. } = entry else {
+                    continue;
+                };
+                let payload = match self.read_regular_object_bytes(object) {
+                    Ok(payload) if content_id(&payload) == *object => payload,
+                    Ok(_) | Err(ObjectReadError::Missing | ObjectReadError::NotFile) => continue,
+                    Err(ObjectReadError::Io(err)) => return Err(err),
+                };
+                let actual_size = payload.len() as u64;
+                if *size != actual_size {
+                    *size = actual_size;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.write_checkpoint(checkpoint)?;
+                rewritten_checkpoints.insert(checkpoint.checkpoint_id.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn operation_journal_write_objects_for_repair(&self) -> anyhow::Result<BTreeSet<String>> {
+        let mut objects = BTreeSet::new();
+        for path in self.journal_files_for_verify(OPERATION_JOURNAL_DIR)? {
+            let Ok(run_id) = journal_file_stem(&path) else {
+                continue;
+            };
+            let Ok(events) = self.read_operation_journal_path(run_id, &path) else {
+                continue;
+            };
+            for event in events {
+                if let WorkspaceOperation::Write { object, .. } = event.op {
+                    objects.insert(object);
+                }
+            }
+        }
+        Ok(objects)
+    }
+
+    fn recover_objects_from_workspace(
+        &self,
+        objects: &BTreeSet<String>,
+        recovered_objects: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let needed = objects
+            .iter()
+            .filter_map(|object| match self.object_needs_recovery(object) {
+                Ok(true) => Some(Ok(object.clone())),
+                Ok(false) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .collect::<anyhow::Result<BTreeSet<_>>>()?;
+        if needed.is_empty() {
+            return Ok(());
+        }
+        self.recover_objects_from_workspace_dir(&self.root, &needed, recovered_objects)
+    }
+
+    fn recover_objects_from_workspace_dir(
+        &self,
+        dir: &Path,
+        needed: &BTreeSet<String>,
+        recovered_objects: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        if needed
+            .iter()
+            .all(|object| recovered_objects.contains(object))
+        {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = relative_string(&self.root, &path)?;
+            if should_ignore(&relative) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                self.recover_objects_from_workspace_dir(&path, needed, recovered_objects)?;
+            } else if metadata.is_file() {
+                let mut file = File::open(&path)?;
+                let mut payload = Vec::new();
+                file.read_to_end(&mut payload)?;
+                let object = content_id(&payload);
+                if needed.contains(&object) && self.object_needs_recovery(&object)? {
+                    self.store_bytes(&payload)?;
+                    recovered_objects.insert(object);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn object_needs_recovery(&self, object: &str) -> anyhow::Result<bool> {
+        match self.read_regular_object_bytes(object) {
+            Ok(payload) => Ok(content_id(&payload) != object),
+            Err(ObjectReadError::Missing | ObjectReadError::NotFile) => Ok(true),
+            Err(ObjectReadError::Io(err)) => Err(err),
+        }
+    }
+
+    fn remove_unrestorable_checkpoints(
+        &self,
+        checkpoints: &mut Vec<WorkspaceCheckpoint>,
+        removed_checkpoints: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let mut retained = Vec::new();
+        for checkpoint in checkpoints.drain(..) {
+            if self.checkpoint_objects_are_restorable(&checkpoint)? {
+                retained.push(checkpoint);
+            } else {
+                let path = self.checkpoint_path(&checkpoint.checkpoint_id);
+                self.remove_metadata_path(&path)?;
+                removed_checkpoints.insert(self.store_relative_label(&path));
+            }
+        }
+        *checkpoints = retained;
+        Ok(())
+    }
+
+    fn checkpoint_objects_are_restorable(
+        &self,
+        checkpoint: &WorkspaceCheckpoint,
+    ) -> anyhow::Result<bool> {
+        for entry in checkpoint.entries.values() {
+            let WorkspaceEntry::File { size, object, .. } = entry else {
+                continue;
+            };
+            match self.read_object_payload(object, *size) {
+                Ok(_) => {}
+                Err(err)
+                    if err.to_string().contains("not found")
+                        || err.to_string().contains("corrupt object content")
+                        || err.to_string().contains("size mismatch") =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
+    }
+
+    fn repair_head_ref(
+        &self,
+        checkpoints: &[WorkspaceCheckpoint],
+        repaired_head: &mut Option<String>,
+        cleared_head: &mut bool,
+    ) -> anyhow::Result<()> {
+        let checkpoint_ids = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.checkpoint_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let head_path = self.head_path();
+        let current_head = match read_optional_regular_file_to_string(&head_path) {
+            Ok(Some(text)) => Some(text.trim().to_string()),
+            Ok(None) => return Ok(()),
+            Err(_) => Some(String::new()),
+        };
+        let Some(current_head) = current_head else {
+            return Ok(());
+        };
+        let valid_head = !current_head.is_empty()
+            && validate_store_file_stem("head checkpoint id", &current_head).is_ok()
+            && checkpoint_ids.contains(current_head.as_str());
+        if valid_head {
+            return Ok(());
+        }
+
+        let replacement = checkpoints
+            .iter()
+            .max_by_key(|checkpoint| checkpoint.created_at)
+            .map(|checkpoint| checkpoint.checkpoint_id.clone());
+        self.remove_metadata_path(&head_path)?;
+        if let Some(replacement) = replacement {
+            atomic_write(&head_path, format!("{replacement}\n").as_bytes())?;
+            *repaired_head = Some(replacement);
+        } else {
+            *cleared_head = true;
+        }
+        Ok(())
+    }
+
+    fn repair_journal_directory(
+        &self,
+        dir_name: &str,
+        kind: JournalKind,
+        checkpoint_ids: &BTreeSet<&str>,
+        rewritten_journals: &mut BTreeSet<String>,
+        removed_journals: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let active_dir = self.store.join(dir_name);
+        let compacted_dir = active_dir.join(COMPACTED_DIR);
+        let entries = match fs::read_dir(&active_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+
+        for entry in entries {
+            let entry = entry?;
+            let active = entry.path();
+            if active.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let compacted = compacted_dir.join(entry.file_name());
+            if path_exists_no_follow(&compacted)? {
+                self.repair_journal_pair(
+                    &active,
+                    &compacted,
+                    kind,
+                    checkpoint_ids,
+                    removed_journals,
+                )?;
+            }
+        }
+
+        for path in self.journal_files_for_verify(dir_name)? {
+            if !path_exists_no_follow(&path)? {
+                continue;
+            }
+            if !self.journal_file_is_valid_for_repair(&path, kind, checkpoint_ids)? {
+                if self.rewrite_valid_journal_prefix_for_repair(&path, kind, checkpoint_ids)?
+                    && self.journal_file_is_valid_for_repair(&path, kind, checkpoint_ids)?
+                {
+                    rewritten_journals.insert(self.store_relative_label(&path));
+                    continue;
+                }
+                self.remove_metadata_path(&path)?;
+                removed_journals.insert(self.store_relative_label(&path));
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_journal_pair(
+        &self,
+        active: &Path,
+        compacted: &Path,
+        kind: JournalKind,
+        checkpoint_ids: &BTreeSet<&str>,
+        removed_journals: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let active_valid = self.journal_file_is_valid_for_repair(active, kind, checkpoint_ids)?;
+        let compacted_valid =
+            self.journal_file_is_valid_for_repair(compacted, kind, checkpoint_ids)?;
+        let bytes_equal = match (
+            read_regular_file_bytes(active),
+            read_regular_file_bytes(compacted),
+        ) {
+            (Ok(active), Ok(compacted)) => active == compacted,
+            _ => false,
+        };
+
+        let remove_active = if bytes_equal {
+            true
+        } else {
+            compacted_valid || !active_valid
+        };
+        let remove_compacted = !bytes_equal && active_valid && !compacted_valid;
+
+        if remove_active && path_exists_no_follow(active)? {
+            self.remove_metadata_path(active)?;
+            removed_journals.insert(self.store_relative_label(active));
+        }
+        if remove_compacted && path_exists_no_follow(compacted)? {
+            self.remove_metadata_path(compacted)?;
+            removed_journals.insert(self.store_relative_label(compacted));
+        }
+        Ok(())
+    }
+
+    fn journal_file_is_valid_for_repair(
+        &self,
+        path: &Path,
+        kind: JournalKind,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<bool> {
+        let errors = match kind {
+            JournalKind::Run => self.run_journal_errors_for_verify(path, checkpoint_ids)?,
+            JournalKind::Operation => {
+                self.operation_journal_errors_for_verify(path, checkpoint_ids)?
+            }
+        };
+        Ok(errors.is_empty())
+    }
+
+    fn rewrite_valid_journal_prefix_for_repair(
+        &self,
+        path: &Path,
+        kind: JournalKind,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<bool> {
+        match kind {
+            JournalKind::Run => {
+                self.rewrite_valid_run_journal_prefix_for_repair(path, checkpoint_ids)
+            }
+            JournalKind::Operation => {
+                self.rewrite_valid_operation_journal_prefix_for_repair(path, checkpoint_ids)
+            }
+        }
+    }
+
+    fn rewrite_valid_run_journal_prefix_for_repair(
+        &self,
+        path: &Path,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<bool> {
+        let run_id = journal_file_stem(path)?;
+        validate_store_file_stem("journal run id", run_id)?;
+        let text = match read_regular_file_to_string(path) {
+            Ok(text) => text,
+            Err(_) => return Ok(false),
+        };
+        let lines = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let mut base_checkpoint = None::<String>;
+        let mut target_checkpoint = None::<String>;
+        let mut previous_ts = None::<u128>;
+
+        for (index, line) in lines.iter().enumerate() {
+            let Ok(event) = serde_json::from_str::<WorkspaceJournalEvent>(line) else {
+                break;
+            };
+            if event.run_id.to_string() != run_id || event.seq != index + 1 {
+                break;
+            }
+            if validate_journal_event(&event).is_err() {
+                break;
+            }
+            if previous_ts.is_some_and(|previous| event.ts < previous) {
+                break;
+            }
+            if base_checkpoint
+                .as_ref()
+                .is_some_and(|expected| expected != &event.base_checkpoint)
+            {
+                break;
+            }
+            if target_checkpoint
+                .as_ref()
+                .is_some_and(|expected| expected != &event.target_checkpoint)
+            {
+                break;
+            }
+            previous_ts = Some(event.ts);
+            base_checkpoint.get_or_insert_with(|| event.base_checkpoint.clone());
+            target_checkpoint.get_or_insert_with(|| event.target_checkpoint.clone());
+            events.push(event);
+        }
+
+        if events.is_empty() || events.len() == lines.len() {
+            return Ok(false);
+        }
+        if events.iter().any(|event| {
+            !checkpoint_ids.contains(event.base_checkpoint.as_str())
+                || !checkpoint_ids.contains(event.target_checkpoint.as_str())
+        }) {
+            return Ok(false);
+        }
+        write_run_journal_file(path, &events)?;
+        Ok(true)
+    }
+
+    fn rewrite_valid_operation_journal_prefix_for_repair(
+        &self,
+        path: &Path,
+        checkpoint_ids: &BTreeSet<&str>,
+    ) -> anyhow::Result<bool> {
+        let run_id = journal_file_stem(path)?;
+        validate_store_file_stem("operation journal run id", run_id)?;
+        let text = match read_regular_file_to_string(path) {
+            Ok(text) => text,
+            Err(_) => return Ok(false),
+        };
+        let lines = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        let mut events = Vec::new();
+        let mut base_checkpoint = None::<String>;
+        let mut previous_ts = None::<u128>;
+
+        for (index, line) in lines.iter().enumerate() {
+            let Ok(event) = serde_json::from_str::<WorkspaceOperationEvent>(line) else {
+                break;
+            };
+            if event.run_id.to_string() != run_id || event.seq != index + 1 {
+                break;
+            }
+            if validate_operation_event(&event).is_err() {
+                break;
+            }
+            if previous_ts.is_some_and(|previous| event.ts < previous) {
+                break;
+            }
+            if base_checkpoint
+                .as_ref()
+                .is_some_and(|expected| expected != &event.base_checkpoint)
+            {
+                break;
+            }
+            previous_ts = Some(event.ts);
+            base_checkpoint.get_or_insert_with(|| event.base_checkpoint.clone());
+            events.push(event);
+        }
+
+        if events.is_empty() || events.len() == lines.len() {
+            return Ok(false);
+        }
+        if events
+            .iter()
+            .any(|event| !checkpoint_ids.contains(event.base_checkpoint.as_str()))
+        {
+            return Ok(false);
+        }
+        for event in &events {
+            if let WorkspaceOperation::Write { object, len, .. } = &event.op
+                && self.read_object_payload(object, *len).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        write_operation_journal_file(path, &events)?;
+        Ok(true)
+    }
+
+    fn remove_metadata_path(&self, path: &Path) -> anyhow::Result<bool> {
+        let removed = remove_workspace_path(path)?;
+        if removed {
+            sync_parent_dir(path)?;
+        }
+        Ok(removed)
+    }
+
+    fn remove_stale_temp_files(&self) -> anyhow::Result<(usize, u64)> {
+        let mut removed_files = 0;
+        let mut removed_bytes = 0;
+        self.remove_stale_temp_files_in_dir(&self.store, &mut removed_files, &mut removed_bytes)?;
+        Ok((removed_files, removed_bytes))
+    }
+
+    fn remove_stale_temp_files_in_dir(
+        &self,
+        dir: &Path,
+        removed_files: &mut usize,
+        removed_bytes: &mut u64,
+    ) -> anyhow::Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                self.remove_stale_temp_files_in_dir(&path, removed_files, removed_bytes)?;
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !is_shadox_temp_file_name(name) {
+                continue;
+            }
+            let len = metadata.len();
+            fs::remove_file(&path)?;
+            sync_parent_dir(&path)?;
+            *removed_files += 1;
+            *removed_bytes += len;
+        }
+        Ok(())
+    }
+
     fn store_relative_label(&self, path: &Path) -> String {
         path.strip_prefix(&self.store)
             .ok()
@@ -2411,6 +3203,53 @@ fn validate_checkpoint_entry(entry: &WorkspaceEntry) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn checkpoint_parent_is_invalid(
+    checkpoint_id: &str,
+    parent: &str,
+    parent_by_id: &BTreeMap<String, Option<String>>,
+) -> bool {
+    if parent == checkpoint_id || !parent_by_id.contains_key(parent) {
+        return true;
+    }
+
+    let mut seen = BTreeSet::new();
+    seen.insert(checkpoint_id);
+    let mut cursor = Some(parent);
+    while let Some(current) = cursor {
+        if !seen.insert(current) {
+            return true;
+        }
+        cursor = parent_by_id
+            .get(current)
+            .and_then(|parent| parent.as_deref());
+    }
+    false
+}
+
+fn nearest_retained_parent(
+    checkpoint_id: &str,
+    parent_by_id: &BTreeMap<String, Option<String>>,
+    retain_ids: &BTreeSet<String>,
+) -> Option<String> {
+    let mut seen = BTreeSet::new();
+    seen.insert(checkpoint_id);
+    let mut cursor = parent_by_id
+        .get(checkpoint_id)
+        .and_then(|parent| parent.as_deref());
+    while let Some(parent) = cursor {
+        if !seen.insert(parent) {
+            return None;
+        }
+        if retain_ids.contains(parent) {
+            return Some(parent.to_string());
+        }
+        cursor = parent_by_id
+            .get(parent)
+            .and_then(|parent| parent.as_deref());
+    }
+    None
 }
 
 fn checkpoint_parent_mismatches_for_verify(checkpoints: &[WorkspaceCheckpoint]) -> Vec<String> {
@@ -3472,6 +4311,15 @@ fn canonical_candidate_path(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(normalized)
 }
 
+fn write_run_journal_file(path: &Path, events: &[WorkspaceJournalEvent]) -> anyhow::Result<()> {
+    let mut contents = Vec::new();
+    for event in events {
+        serde_json::to_writer(&mut contents, event)?;
+        contents.write_all(b"\n")?;
+    }
+    atomic_write(path, &contents)
+}
+
 fn write_operation_journal_file(
     path: &Path,
     events: &[WorkspaceOperationEvent],
@@ -3482,6 +4330,35 @@ fn write_operation_journal_file(
         contents.write_all(b"\n")?;
     }
     atomic_write(path, &contents)
+}
+
+#[cfg(test)]
+fn push_atomic_write_fault_for(path_fragment: Option<&'static str>, fault: AtomicWriteFault) {
+    ATOMIC_WRITE_FAULTS.with(|faults| {
+        faults.borrow_mut().push_back(AtomicWriteFaultSpec {
+            phase: fault,
+            path_fragment,
+        });
+    });
+}
+
+#[cfg(test)]
+fn take_atomic_write_fault(path: &Path, fault: AtomicWriteFault) -> bool {
+    ATOMIC_WRITE_FAULTS.with(|faults| {
+        let mut faults = faults.borrow_mut();
+        let matches = faults.front().is_some_and(|spec| {
+            spec.phase == fault
+                && spec
+                    .path_fragment
+                    .is_none_or(|fragment| path.to_string_lossy().contains(fragment))
+        });
+        if matches {
+            faults.pop_front();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
@@ -3495,6 +4372,10 @@ fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         file_name.to_string_lossy(),
         Uuid::new_v4().simple()
     ));
+    #[cfg(test)]
+    let mut preserve_temp_on_error = false;
+    #[cfg(not(test))]
+    let preserve_temp_on_error = false;
 
     let result = (|| -> anyhow::Result<()> {
         let mut file = OpenOptions::new()
@@ -3504,12 +4385,27 @@ fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        if take_atomic_write_fault(path, AtomicWriteFault::AfterTempSync) {
+            preserve_temp_on_error = true;
+            return Err(anyhow::anyhow!(
+                "injected atomic write fault after temp sync: {}",
+                path.display()
+            ));
+        }
         install_temp_file(&temp, path)?;
+        #[cfg(test)]
+        if take_atomic_write_fault(path, AtomicWriteFault::AfterInstallBeforeParentSync) {
+            return Err(anyhow::anyhow!(
+                "injected atomic write fault after install before parent sync: {}",
+                path.display()
+            ));
+        }
         sync_parent_dir(path)?;
         Ok(())
     })();
 
-    if result.is_err() {
+    if result.is_err() && !preserve_temp_on_error {
         let _ = fs::remove_file(&temp);
     }
     result
@@ -3538,6 +4434,10 @@ fn writable_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+fn is_shadox_temp_file_name(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
 }
 
 #[cfg(unix)]
@@ -3627,6 +4527,110 @@ mod tests {
         assert!(fs::symlink_metadata(&target).unwrap().is_file());
         assert_eq!(fs::read(&target).unwrap(), b"payload");
         assert!(fs::symlink_metadata(&missing).is_err());
+    }
+
+    #[test]
+    fn gc_removes_checkpoint_temp_file_left_by_interrupted_atomic_write() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        push_atomic_write_fault_for(Some(CHECKPOINT_DIR), AtomicWriteFault::AfterTempSync);
+        let error = store
+            .create_checkpoint(Some("interrupted".to_string()), None, true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected atomic write fault"),
+            "{error:?}"
+        );
+
+        let checkpoint_dir = store.store.join(CHECKPOINT_DIR);
+        let temp_files = fs::read_dir(&checkpoint_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_shadox_temp_file_name)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(temp_files.len(), 1);
+        assert!(store.verify().unwrap().ok);
+
+        let gc = store.gc().unwrap();
+
+        assert_eq!(gc.removed_temp_files, 1);
+        assert!(
+            fs::read_dir(&checkpoint_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| entry
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| !is_shadox_temp_file_name(name)))
+        );
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn checkpoint_is_valid_after_install_before_parent_sync_fault() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        push_atomic_write_fault_for(
+            Some(CHECKPOINT_DIR),
+            AtomicWriteFault::AfterInstallBeforeParentSync,
+        );
+        let error = store
+            .create_checkpoint(Some("installed".to_string()), None, true)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected atomic write fault"),
+            "{error:?}"
+        );
+
+        let checkpoints = store.list_checkpoints().unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].message.as_deref(), Some("installed"));
+        assert_eq!(store.head().unwrap(), None);
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn gc_removes_operation_journal_temp_and_unreferenced_object_after_append_fault() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "hello world").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        push_atomic_write_fault_for(Some(OPERATION_JOURNAL_DIR), AtomicWriteFault::AfterTempSync);
+        let error = store
+            .append_write_operation(run_id, base.checkpoint_id, "a.txt", 6, b"rust")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected atomic write fault"),
+            "{error:?}"
+        );
+
+        let object = content_id(b"rust");
+        assert!(store.object_path(&object).exists());
+        assert!(!store.operation_journal_path(&run_id.to_string()).exists());
+
+        let gc = store.gc().unwrap();
+
+        assert_eq!(gc.removed_objects, 1);
+        assert_eq!(gc.removed_temp_files, 1);
+        assert!(!store.object_path(&object).exists());
+        assert!(store.verify().unwrap().ok);
     }
 
     #[test]
@@ -4110,6 +5114,11 @@ mod tests {
         fs::write(&stray, "stray").unwrap();
         let non_object = store.store.join(OBJECT_DIR).join("scratch.tmp");
         fs::write(&non_object, "keep").unwrap();
+        let temp = store
+            .store
+            .join(CHECKPOINT_DIR)
+            .join(".ckpt_partial.json.123.tmp");
+        fs::write(&temp, "partial").unwrap();
 
         let verify = store.verify().unwrap();
         assert!(verify.ok);
@@ -4118,8 +5127,98 @@ mod tests {
 
         let gc = store.gc().unwrap();
         assert_eq!(gc.removed_objects, 1);
+        assert_eq!(gc.removed_invalid_objects, 1);
+        assert_eq!(gc.removed_temp_files, 1);
+        assert_eq!(gc.removed_temp_bytes, "partial".len() as u64);
         assert!(!stray.exists());
-        assert!(non_object.exists());
+        assert!(!non_object.exists());
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn prune_checkpoints_keeps_latest_and_reclaims_old_objects() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(workspace).unwrap();
+        let first = store
+            .create_checkpoint(Some("first".to_string()), None, true)
+            .unwrap();
+        while epoch_millis() <= first.created_at {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let second = store
+            .create_checkpoint(Some("second".to_string()), None, true)
+            .unwrap();
+        while epoch_millis() <= second.created_at {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(workspace.join("a.txt"), "three").unwrap();
+        let third = store
+            .create_checkpoint(Some("third".to_string()), None, true)
+            .unwrap();
+
+        let report = store.prune_checkpoints(1).unwrap();
+
+        assert_eq!(report.keep_last, 1);
+        assert_eq!(
+            report.retained_checkpoints,
+            vec![third.checkpoint_id.clone()]
+        );
+        assert_eq!(
+            report
+                .removed_checkpoints
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([first.checkpoint_id.clone(), second.checkpoint_id.clone()])
+        );
+        assert_eq!(
+            report.rewritten_checkpoints,
+            vec![third.checkpoint_id.clone()]
+        );
+        assert_eq!(report.gc.removed_objects, 2);
+        assert!(!store.object_path(&content_id(b"one")).exists());
+        assert!(!store.object_path(&content_id(b"two")).exists());
+        assert!(store.object_path(&content_id(b"three")).exists());
+        assert_eq!(store.head().unwrap(), Some(third.checkpoint_id));
+        assert!(store.verify().unwrap().ok);
+        assert_eq!(store.list_checkpoints().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn prune_checkpoints_always_retains_current_head() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(workspace).unwrap();
+        let head = store
+            .create_checkpoint(Some("head".to_string()), None, true)
+            .unwrap();
+        while epoch_millis() <= head.created_at {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let candidate = store
+            .create_checkpoint(Some("candidate".to_string()), None, false)
+            .unwrap();
+
+        let report = store.prune_checkpoints(1).unwrap();
+
+        assert_eq!(
+            report
+                .retained_checkpoints
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([candidate.checkpoint_id.clone(), head.checkpoint_id.clone()])
+        );
+        assert!(report.removed_checkpoints.is_empty());
+        assert_eq!(store.head().unwrap(), Some(head.checkpoint_id));
+        assert!(store.verify().unwrap().ok);
     }
 
     #[test]
@@ -4864,6 +5963,169 @@ mod tests {
         assert!(verify.invalid_refs.is_empty());
         assert!(verify.missing_objects.is_empty());
         assert!(verify.corrupt_objects.is_empty());
+    }
+
+    #[test]
+    fn repair_recovers_missing_checkpoint_object_from_workspace() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"one");
+        fs::remove_file(store.object_path(&object)).unwrap();
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert_eq!(verify.missing_objects, vec![object.clone()]);
+
+        let repair = store.repair().unwrap();
+
+        assert!(repair.repaired);
+        assert_eq!(repair.recovered_objects, vec![object.clone()]);
+        assert!(repair.verify_after.ok);
+        assert_eq!(fs::read(store.object_path(&object)).unwrap(), b"one");
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn repair_removes_unrecoverable_checkpoint_and_clears_head() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        let object = content_id(b"one");
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::remove_file(store.object_path(&object)).unwrap();
+
+        let repair = store.repair().unwrap();
+
+        assert!(repair.repaired);
+        assert!(repair.cleared_head);
+        assert!(
+            repair
+                .removed_checkpoints
+                .contains(&format!("checkpoints/{}.json", checkpoint.checkpoint_id)),
+            "{repair:?}"
+        );
+        assert!(repair.verify_after.ok);
+        assert_eq!(store.head().unwrap(), None);
+        assert!(!store.checkpoint_path(&checkpoint.checkpoint_id).exists());
+    }
+
+    #[test]
+    fn repair_removes_truncated_run_journal_after_interrupted_write() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+        let journal = store.journal_path(&run_id.to_string());
+        fs::write(&journal, b"{\"schema_version\":").unwrap();
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_journals.len(), 1);
+
+        let repair = store.repair().unwrap();
+
+        assert!(repair.repaired);
+        assert!(
+            repair
+                .removed_journals
+                .contains(&format!("journals/{run_id}.jsonl")),
+            "{repair:?}"
+        );
+        assert!(repair.verify_after.ok);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn repair_truncates_run_journal_to_last_valid_event_after_half_write() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let run_id = Uuid::new_v4();
+        let (store, session, _) = WorkspaceStore::begin_run(&workspace, run_id).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        fs::write(workspace.join("b.txt"), "new").unwrap();
+        store
+            .finish_run(session, run_id, true, false, false)
+            .unwrap();
+        let journal = store.journal_path(&run_id.to_string());
+        let text = fs::read_to_string(&journal).unwrap();
+        let first = text.lines().next().unwrap();
+        fs::write(&journal, format!("{first}\n{{\"schema_version\":")).unwrap();
+
+        let repair = store.repair().unwrap();
+
+        assert!(repair.repaired);
+        assert!(
+            repair
+                .rewritten_journals
+                .contains(&format!("journals/{run_id}.jsonl")),
+            "{repair:?}"
+        );
+        assert!(repair.removed_journals.is_empty());
+        assert!(repair.verify_after.ok);
+        let events = store.list_journal(&run_id.to_string()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+    }
+
+    #[test]
+    fn repair_severs_missing_parent_and_fixes_checkpoint_size() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let parent = store
+            .create_checkpoint(Some("parent".to_string()), None, true)
+            .unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        let mut child = store
+            .create_checkpoint(Some("child".to_string()), None, true)
+            .unwrap();
+        let WorkspaceEntry::File { size, .. } = child.entries.get_mut("a.txt").unwrap() else {
+            panic!("expected a.txt file entry");
+        };
+        *size = 99;
+        store.write_checkpoint(&child).unwrap();
+        fs::remove_file(store.checkpoint_path(&parent.checkpoint_id)).unwrap();
+
+        let verify = store.verify().unwrap();
+        assert!(!verify.ok);
+        assert_eq!(verify.invalid_checkpoints.len(), 2);
+
+        let repair = store.repair().unwrap();
+
+        assert!(repair.repaired);
+        assert!(repair.verify_after.ok);
+        assert!(
+            repair.rewritten_checkpoints.contains(&child.checkpoint_id),
+            "{repair:?}"
+        );
+        let repaired_child = store.load_checkpoint(&child.checkpoint_id).unwrap();
+        assert_eq!(repaired_child.parent, None);
+        let WorkspaceEntry::File { size, .. } = repaired_child.entries.get("a.txt").unwrap() else {
+            panic!("expected a.txt file entry");
+        };
+        assert_eq!(*size, 3);
     }
 
     #[test]
@@ -7830,6 +9092,45 @@ mod tests {
             error.to_string().contains("timestamp went backwards"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn operation_journal_append_stress_preserves_sequence_and_replay_content() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let view = dir.path().join("view");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.bin"), Vec::<u8>::new()).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        let expected = (0u8..64).collect::<Vec<_>>();
+        for (offset, byte) in expected.iter().copied().enumerate() {
+            store
+                .append_write_operation(
+                    run_id,
+                    base.checkpoint_id.clone(),
+                    "a.bin",
+                    offset as u64,
+                    &[byte],
+                )
+                .unwrap();
+        }
+
+        let events = store.list_operation_journal(&run_id.to_string()).unwrap();
+        assert_eq!(events.len(), expected.len());
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.seq, index + 1);
+        }
+
+        let report = store
+            .replay_operation_journal(&run_id.to_string(), None, None, &view, false)
+            .unwrap();
+
+        assert_eq!(report.applied_events, expected.len());
+        assert_eq!(fs::read(view.join("a.bin")).unwrap(), expected);
+        assert!(store.verify().unwrap().ok);
     }
 
     #[test]
