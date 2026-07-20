@@ -5,12 +5,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::cell::RefCell;
+use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -643,6 +645,10 @@ pub struct WorkspaceStore {
     root: PathBuf,
     store: PathBuf,
     lock: Option<WorkspaceLock>,
+    /// In-memory operation-journal sequence counters, keyed by run id, so an
+    /// append never has to read or rewrite the growing journal. Seeded lazily
+    /// from the on-disk journal the first time a run is appended to.
+    operation_seq_cache: Mutex<HashMap<String, (usize, String)>>,
 }
 
 struct WorkspaceLock {
@@ -728,7 +734,12 @@ impl WorkspaceStore {
         let store = root.join(STORE_DIR);
         ensure_metadata_store_directories(&root, &store)?;
         let lock = Some(WorkspaceLock::acquire(&store)?);
-        Ok(Self { root, store, lock })
+        Ok(Self {
+            root,
+            store,
+            lock,
+            operation_seq_cache: Mutex::new(HashMap::new()),
+        })
     }
 
     pub fn open_read_only(root: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -739,6 +750,7 @@ impl WorkspaceStore {
             root,
             store,
             lock: None,
+            operation_seq_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1009,70 +1021,7 @@ impl WorkspaceStore {
         base_checkpoint: impl Into<String>,
         op: WorkspaceOperation,
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        self.ensure_mutable()?;
-        let base_checkpoint = base_checkpoint.into();
-        let (path, existing) =
-            self.prepare_operation_event_append(run_id, &base_checkpoint, &op)?;
-        self.write_prepared_operation_event(path, existing, run_id, base_checkpoint, op)
-    }
-
-    fn prepare_operation_event_append(
-        &self,
-        run_id: Uuid,
-        base_checkpoint: &str,
-        op: &WorkspaceOperation,
-    ) -> anyhow::Result<(PathBuf, Vec<WorkspaceOperationEvent>)> {
-        self.load_checkpoint(base_checkpoint)?;
-        validate_operation(op)?;
-        let run_id_string = run_id.to_string();
-        if path_exists_no_follow(&self.compacted_operation_journal_path(&run_id_string))? {
-            return Err(anyhow::anyhow!(
-                "operation journal {run_id} is compacted and cannot be appended"
-            ));
-        }
-        let path = self.operation_journal_path(&run_id_string);
-        let existing = if path_exists_no_follow(&path)? {
-            self.read_operation_journal(&run_id_string)?
-        } else {
-            Vec::new()
-        };
-        if let Some(first) = existing.first() {
-            if first.run_id != run_id {
-                return Err(anyhow::anyhow!(
-                    "operation journal file name and event run_id do not match"
-                ));
-            }
-            if first.base_checkpoint != base_checkpoint {
-                return Err(anyhow::anyhow!(
-                    "operation journal {run_id} already uses base checkpoint {}",
-                    first.base_checkpoint
-                ));
-            }
-        };
-        Ok((path, existing))
-    }
-
-    fn write_prepared_operation_event(
-        &self,
-        path: PathBuf,
-        existing: Vec<WorkspaceOperationEvent>,
-        run_id: Uuid,
-        base_checkpoint: String,
-        op: WorkspaceOperation,
-    ) -> anyhow::Result<WorkspaceOperationEvent> {
-        let seq = existing.len() + 1;
-        let event = WorkspaceOperationEvent {
-            schema_version: FS_OPERATION_JOURNAL_SCHEMA_VERSION,
-            seq,
-            ts: epoch_millis(),
-            run_id,
-            base_checkpoint,
-            op,
-        };
-        let mut events = existing;
-        events.push(event.clone());
-        write_operation_journal_file(&path, &events)?;
-        Ok(event)
+        self.append_operation_event_fast(run_id, base_checkpoint.into(), op, None)
     }
 
     pub fn append_write_operation(
@@ -1083,20 +1032,124 @@ impl WorkspaceStore {
         offset: u64,
         bytes: &[u8],
     ) -> anyhow::Result<WorkspaceOperationEvent> {
-        self.ensure_mutable()?;
-        let base_checkpoint = base_checkpoint.into();
-        let path = path.into();
         let object = content_id(bytes);
         let op = WorkspaceOperation::Write {
-            path,
+            path: path.into(),
             offset,
             object,
             len: bytes.len() as u64,
         };
-        let (journal_path, existing) =
-            self.prepare_operation_event_append(run_id, &base_checkpoint, &op)?;
-        self.store_bytes(bytes)?;
-        self.write_prepared_operation_event(journal_path, existing, run_id, base_checkpoint, op)
+        self.append_operation_event_fast(run_id, base_checkpoint.into(), op, Some(bytes))
+    }
+
+    /// Append an operation event in O(1): one line written via `O_APPEND` plus
+    /// an fsync, with the sequence number supplied by an in-memory counter so
+    /// the growing journal is never re-read or rewritten. The counter is seeded
+    /// from the existing journal the first time a run is appended to in this
+    /// store. The seed-append-bump sequence runs under the cache lock so
+    /// concurrent appends cannot interleave or reuse a sequence number.
+    fn append_operation_event_fast(
+        &self,
+        run_id: Uuid,
+        base_checkpoint: String,
+        op: WorkspaceOperation,
+        store_payload: Option<&[u8]>,
+    ) -> anyhow::Result<WorkspaceOperationEvent> {
+        self.ensure_mutable()?;
+        self.load_checkpoint(&base_checkpoint)?;
+        validate_operation(&op)?;
+        let run_id_string = run_id.to_string();
+        if path_exists_no_follow(&self.compacted_operation_journal_path(&run_id_string))? {
+            return Err(anyhow::anyhow!(
+                "operation journal {run_id} is compacted and cannot be appended"
+            ));
+        }
+        let journal_path = self.operation_journal_path(&run_id_string);
+        let mut cache = self
+            .operation_seq_cache
+            .lock()
+            .expect("operation seq cache poisoned");
+        // Validate base-checkpoint consistency and reserve the sequence number
+        // BEFORE storing the payload, so a rejected append leaves no object.
+        let seq = self.seed_operation_seq_locked(
+            &mut cache,
+            &run_id_string,
+            &journal_path,
+            run_id,
+            &base_checkpoint,
+        )?;
+        // Store the content-addressed payload before journaling so a failure
+        // here leaves no dangling journal reference. Content addressing makes
+        // this idempotent and safe across retries.
+        if let Some(bytes) = store_payload {
+            self.store_bytes(bytes)?;
+        }
+        let event = WorkspaceOperationEvent {
+            schema_version: FS_OPERATION_JOURNAL_SCHEMA_VERSION,
+            seq,
+            ts: epoch_millis(),
+            run_id,
+            base_checkpoint: base_checkpoint.clone(),
+            op,
+        };
+        append_operation_journal_line(&journal_path, &event)?;
+        cache.insert(run_id_string, (seq + 1, base_checkpoint));
+        Ok(event)
+    }
+
+    /// Resolve the next sequence number for a run and check base-checkpoint
+    /// consistency. The warm path returns the cached counter after verifying
+    /// the caller's base matches the base the journal was opened with; the cold
+    /// path reads the existing journal once to seed the counter and validates
+    /// that the file's first event matches the caller's run id and base
+    /// checkpoint, matching the previous full-read behavior.
+    fn seed_operation_seq_locked(
+        &self,
+        cache: &mut HashMap<String, (usize, String)>,
+        run_id_string: &str,
+        journal_path: &Path,
+        run_id: Uuid,
+        base_checkpoint: &str,
+    ) -> anyhow::Result<usize> {
+        if let Some((next, cached_base)) = cache.get(run_id_string) {
+            if cached_base.as_str() != base_checkpoint {
+                return Err(anyhow::anyhow!(
+                    "operation journal {run_id} already uses base checkpoint {cached_base}"
+                ));
+            }
+            return Ok(*next);
+        }
+        let next = if path_exists_no_follow(journal_path)? {
+            let events = self.read_operation_journal(run_id_string)?;
+            if let Some(first) = events.first() {
+                if first.run_id != run_id {
+                    return Err(anyhow::anyhow!(
+                        "operation journal file name and event run_id do not match"
+                    ));
+                }
+                if first.base_checkpoint != base_checkpoint {
+                    return Err(anyhow::anyhow!(
+                        "operation journal {run_id} already uses base checkpoint {}",
+                        first.base_checkpoint
+                    ));
+                }
+            }
+            events.len() + 1
+        } else {
+            1
+        };
+        Ok(next)
+    }
+
+    /// Drop the cached sequence counter for a run, for use after maintenance
+    /// operations (e.g. repair truncation) rewrite the journal out of band and
+    /// would otherwise leave the counter stale.
+    fn forget_operation_seq(&self, run_id_string: &str) {
+        let mut cache = self
+            .operation_seq_cache
+            .lock()
+            .expect("operation seq cache poisoned");
+        cache.remove(run_id_string);
     }
 
     pub fn list_operation_journal(
@@ -3028,6 +3081,7 @@ impl WorkspaceStore {
             }
         }
         write_operation_journal_file(path, &events)?;
+        self.forget_operation_seq(run_id);
         Ok(true)
     }
 
@@ -4320,6 +4374,43 @@ fn write_run_journal_file(path: &Path, events: &[WorkspaceJournalEvent]) -> anyh
     atomic_write(path, &contents)
 }
 
+/// Append a single operation event as one JSONL line using `O_APPEND`, then
+/// fsync. This is O(1) per event — no read of the existing journal and no
+/// full rewrite — so operation journaling scales linearly with event count
+/// instead of quadratically. Atomicity of the single `write_all` plus the
+/// workspace exclusive lock make this safe against concurrent appenders.
+fn append_operation_journal_line(
+    path: &Path,
+    event: &WorkspaceOperationEvent,
+) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(test)]
+    if take_atomic_write_fault(path, AtomicWriteFault::AfterTempSync) {
+        return Err(anyhow::anyhow!(
+            "injected atomic write fault before append: {}",
+            path.display()
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open operation journal for append: {}",
+                path.display()
+            )
+        })?;
+    let mut contents = Vec::new();
+    serde_json::to_writer(&mut contents, event)?;
+    contents.push(b'\n');
+    file.write_all(&contents)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn write_operation_journal_file(
     path: &Path,
     events: &[WorkspaceOperationEvent],
@@ -4603,7 +4694,11 @@ mod tests {
     }
 
     #[test]
-    fn gc_removes_operation_journal_temp_and_unreferenced_object_after_append_fault() {
+    fn gc_removes_unreferenced_object_after_append_fault() {
+        // Append-only journaling writes events via O_APPEND instead of an
+        // atomic temp+rename, so a faulted append leaves no journal temp file;
+        // it leaves only the already-stored payload object, now unreferenced.
+        // GC must reclaim that orphan object.
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -4628,7 +4723,7 @@ mod tests {
         let gc = store.gc().unwrap();
 
         assert_eq!(gc.removed_objects, 1);
-        assert_eq!(gc.removed_temp_files, 1);
+        assert_eq!(gc.removed_temp_files, 0);
         assert!(!store.object_path(&object).exists());
         assert!(store.verify().unwrap().ok);
     }
@@ -9130,6 +9225,51 @@ mod tests {
 
         assert_eq!(report.applied_events, expected.len());
         assert_eq!(fs::read(view.join("a.bin")).unwrap(), expected);
+        assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn operation_journal_append_scales_linearly_with_event_count() {
+        // Guard against the old O(N^2) append path, which re-read and rewrote
+        // the whole journal on every event. Append-only journaling makes N
+        // events cost N single-line appends. The budget is set so the quadratic
+        // path would miss it by orders of magnitude on any runner, without
+        // being flaky on slow disks.
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.bin"), Vec::<u8>::new()).unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+
+        const EVENT_COUNT: usize = 1500;
+        let budget = std::time::Duration::from_secs(20);
+        let start = std::time::Instant::now();
+        for offset in 0..EVENT_COUNT as u64 {
+            store
+                .append_write_operation(
+                    run_id,
+                    base.checkpoint_id.clone(),
+                    "a.bin",
+                    offset,
+                    &[offset as u8],
+                )
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < budget,
+            "appended {EVENT_COUNT} events in {elapsed:?}, expected well under {budget:?} \
+             (a quadratic append path would be orders of magnitude slower)"
+        );
+
+        let events = store.list_operation_journal(&run_id.to_string()).unwrap();
+        assert_eq!(events.len(), EVENT_COUNT);
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event.seq, index + 1);
+        }
         assert!(store.verify().unwrap().ok);
     }
 
