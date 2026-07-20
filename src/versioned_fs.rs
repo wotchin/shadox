@@ -1416,7 +1416,7 @@ impl WorkspaceStore {
         self.repair_checkpoint_sizes(&mut checkpoints, &mut rewritten_checkpoints)?;
 
         let mut needed_objects = referenced_objects(&checkpoints);
-        needed_objects.extend(self.operation_journal_write_objects_for_repair()?);
+        needed_objects.extend(self.operation_journal_write_objects()?);
         self.recover_objects_from_workspace(&needed_objects, &mut recovered_objects)?;
 
         self.remove_unrestorable_checkpoints(&mut checkpoints, &mut removed_checkpoints)?;
@@ -1539,7 +1539,11 @@ impl WorkspaceStore {
     pub fn gc(&self) -> anyhow::Result<WorkspaceGcReport> {
         self.ensure_mutable()?;
         let checkpoints = self.load_all_checkpoints()?;
-        let referenced = referenced_objects(&checkpoints);
+        let mut referenced = referenced_objects(&checkpoints);
+        // An object may be referenced only by an uncommitted operation journal
+        // (e.g. an in-flight FUSE session). Keep those too, or GC could delete
+        // payload objects still needed for op-replay/restore.
+        referenced.extend(self.operation_journal_write_objects()?);
         let mut removed_objects = 0;
         let mut removed_bytes = 0;
         let mut removed_invalid_objects = 0;
@@ -2671,7 +2675,11 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    fn operation_journal_write_objects_for_repair(&self) -> anyhow::Result<BTreeSet<String>> {
+    /// Collect every content-addressed object referenced by `Write` events in
+    /// any operation journal (active or compacted). Used by GC and repair so an
+    /// object referenced only by an uncommitted operation journal is not
+    /// reclaimed. Unparseable journals are skipped best-effort.
+    fn operation_journal_write_objects(&self) -> anyhow::Result<BTreeSet<String>> {
         let mut objects = BTreeSet::new();
         for path in self.journal_files_for_verify(OPERATION_JOURNAL_DIR)? {
             let Ok(run_id) = journal_file_stem(&path) else {
@@ -4726,6 +4734,38 @@ mod tests {
         assert_eq!(gc.removed_temp_files, 0);
         assert!(!store.object_path(&object).exists());
         assert!(store.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn gc_preserves_objects_referenced_only_by_operation_journal() {
+        // An object referenced solely by an uncommitted operation journal (for
+        // example an in-flight FUSE session) must survive GC. Without counting
+        // operation-journal references, GC would delete the payload and break a
+        // later op-replay/restore.
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "base").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let base = store.create_checkpoint(None, None, true).unwrap();
+        let run_id = Uuid::new_v4();
+        store
+            .append_write_operation(
+                run_id,
+                base.checkpoint_id,
+                "a.txt",
+                0,
+                b"uncommitted payload",
+            )
+            .unwrap();
+        let object = content_id(b"uncommitted payload");
+        assert_ne!(object, content_id(b"base"));
+        assert!(store.object_path(&object).exists());
+
+        let gc = store.gc().unwrap();
+        assert_eq!(gc.removed_objects, 0);
+        assert!(store.object_path(&object).exists(), "GC deleted an object still referenced by an operation journal");
     }
 
     #[test]
