@@ -242,6 +242,11 @@ pub struct VersionedWorkspaceSpec {
     pub rollback_on_failure: bool,
     #[serde(default)]
     pub commit_on_success: bool,
+    /// When true (requires the `fuse` feature + Linux), mount a FUSE view of
+    /// the workspace and run the child against it so each filesystem operation
+    /// is captured in the operation journal, enabling op-level replay/restore.
+    #[serde(default)]
+    pub fuse_enabled: bool,
 }
 
 impl Default for ObserveSpec {

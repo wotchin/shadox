@@ -916,6 +916,9 @@ fn spec_from_arguments(arguments: &Value, require_command: bool) -> anyhow::Resu
     if let Some(commit_on_success) = optional_bool(arguments, "commit_on_success") {
         spec.versioned_workspace.commit_on_success = commit_on_success;
     }
+    if optional_bool(arguments, "fuse").unwrap_or(false) {
+        spec.versioned_workspace.fuse_enabled = true;
+    }
 
     if let Some(command) = optional_str_array(arguments, "command")? {
         let mut command = command.into_iter();
@@ -969,7 +972,8 @@ fn run_like_schema(require_command: bool) -> Value {
             "max_trace_output_bytes": { "type": "integer", "minimum": 0 },
             "versioned_workspace": { "type": "string" },
             "rollback_on_failure": { "type": "boolean" },
-            "commit_on_success": { "type": "boolean" }
+            "commit_on_success": { "type": "boolean" },
+            "fuse": { "type": "boolean" }
         },
         "additionalProperties": false
     });

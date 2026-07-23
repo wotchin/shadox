@@ -23,8 +23,87 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+#[cfg(feature = "fuse")]
+mod fuse_run {
+    use super::*;
+    use crate::fuse_adapter::{FuseMountSpec, spawn_recording_fuse};
+
+    /// RAII handle for a run-scoped FUSE mount. Dropping unmounts the filesystem
+    /// (joining the background thread) and removes the mountpoint tempdir, so
+    /// every exit path — success, error, or timeout — tears the mount down. This
+    /// lets `shadox run --fuse` wrap a child so its filesystem operations are
+    /// captured in the operation journal while the snapshot-diff transaction
+    /// still produces the file-level summary.
+    pub(super) struct FuseRun {
+        session: Option<fuser::BackgroundSession>,
+        mountpoint: Option<PathBuf>,
+    }
+
+    impl FuseRun {
+        pub(super) fn mount(
+            workspace: &Path,
+            run_id: Uuid,
+            logger: &TraceLogger,
+        ) -> anyhow::Result<(Self, PathBuf)> {
+            let mountpoint = std::env::temp_dir().join(format!("shadox-fuse-{}", run_id.simple()));
+            std::fs::create_dir_all(&mountpoint)?;
+            let spec = FuseMountSpec {
+                backing: workspace.to_path_buf(),
+                mountpoint: mountpoint.clone(),
+                workspace: workspace.to_path_buf(),
+                run_id,
+                // The snapshot-diff transaction owns commit/rollback of HEAD;
+                // the FUSE recorder only finalizes its operation journal.
+                commit_on_unmount: false,
+            };
+            let session = spawn_recording_fuse(spec)?;
+            logger.emit(
+                "fs.fuse.mount",
+                None,
+                "info",
+                json!({
+                    "mountpoint": mountpoint.display().to_string(),
+                    "workspace": workspace.display().to_string(),
+                    "run_id": run_id.to_string(),
+                }),
+            )?;
+            Ok((
+                Self {
+                    session: Some(session),
+                    mountpoint: Some(mountpoint.clone()),
+                },
+                mountpoint,
+            ))
+        }
+
+        pub(super) fn unmount(self, logger: &TraceLogger) {
+            let _ = logger.emit("fs.fuse.unmount", None, "info", json!({ "phase": "after" }));
+            // Drop performs the actual unmount + mountpoint cleanup.
+        }
+    }
+
+    impl Drop for FuseRun {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take()
+                && let Err(err) = session.umount_and_join()
+            {
+                eprintln!("shadox: FUSE unmount failed: {err}");
+            }
+            if let Some(mountpoint) = self.mountpoint.take() {
+                let _ = std::fs::remove_dir_all(&mountpoint);
+            }
+        }
+    }
+}
+
 pub fn run(spec: SandboxSpec) -> anyhow::Result<RunReport> {
     let effective = spec.effective_policy();
+    #[cfg(not(feature = "fuse"))]
+    if effective.versioned_workspace.fuse_enabled {
+        return Err(anyhow::anyhow!(
+            "FUSE run requested but shadox was built without the `fuse` feature; rebuild with --features fuse"
+        ));
+    }
     let (cmd, args) = effective.command_line()?;
     let run_id = Uuid::new_v4();
     let run_dir = default_run_dir(run_id, effective.versioned_workspace.workspace.as_deref());
@@ -89,6 +168,23 @@ pub fn run(spec: SandboxSpec) -> anyhow::Result<RunReport> {
 
     let versioned_run = prepare_versioned_workspace(&effective, run_id, &logger)?;
 
+    // Optionally mount a FUSE view of the workspace and run the child against
+    // it so each filesystem operation is captured in the operation journal.
+    #[cfg(feature = "fuse")]
+    let (fuse_mountpoint, _fuse_run_guard) = if effective.versioned_workspace.fuse_enabled {
+        let workspace = effective
+            .versioned_workspace
+            .workspace
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("--fuse requires --versioned-workspace"))?;
+        let (run, mountpoint) = fuse_run::FuseRun::mount(workspace, run_id, &logger)?;
+        (Some(mountpoint), Some(run))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "fuse"))]
+    let fuse_mountpoint: Option<PathBuf> = None;
+
     let mut denials = Vec::new();
     let mut prepared = PreparedSandbox::prepare(
         &effective.fs,
@@ -147,8 +243,13 @@ pub fn run(spec: SandboxSpec) -> anyhow::Result<RunReport> {
 
     let mut command = Command::new(&cmd);
     command.args(&args);
-    if let Some(cwd) = &effective.process.cwd {
-        command.current_dir(cwd);
+    // When a FUSE mount is active, the child must run against the mountpoint so
+    // its operations are journaled; otherwise honor the configured cwd.
+    let cwd = fuse_mountpoint
+        .clone()
+        .or_else(|| effective.process.cwd.clone());
+    if let Some(cwd) = cwd {
+        command.current_dir(&cwd);
     }
     if effective.process.clear_env {
         command.env_clear();
@@ -266,6 +367,12 @@ pub fn run(spec: SandboxSpec) -> anyhow::Result<RunReport> {
         .chain(args)
         .collect::<Vec<_>>();
     let hints = diagnostic_hints(&failure, &effective, &output);
+    // The child has exited; tear down the FUSE mount so the recorder finalizes
+    // the operation journal before the snapshot-diff transaction finishes.
+    #[cfg(feature = "fuse")]
+    if let Some(guard) = _fuse_run_guard {
+        guard.unmount(&logger);
+    }
     let fs_report = finish_versioned_workspace(
         versioned_run,
         matches!(failure.kind, FailureKind::Success),
@@ -1358,7 +1465,9 @@ fn default_run_dir(run_id: Uuid, workspace: Option<&Path>) -> PathBuf {
     let prefix = workspace
         .map(|root| root.join(".shadox"))
         .unwrap_or_else(|| PathBuf::from(".shadox"));
-    prefix.join("runs").join(format!("{seconds}-{}", &short[..8]))
+    prefix
+        .join("runs")
+        .join(format!("{seconds}-{}", &short[..8]))
 }
 
 fn read_to_string_trimmed(path: &str) -> anyhow::Result<String> {

@@ -20,7 +20,7 @@ pub use config::{
     SeccompProfile, SecuritySpec, VersionedWorkspaceSpec,
 };
 #[cfg(all(target_os = "linux", feature = "fuse"))]
-pub use fuse_adapter::{FuseMountSpec, mount_recording_fuse};
+pub use fuse_adapter::{FuseMountSpec, mount_recording_fuse, spawn_recording_fuse};
 pub use report::{EnvReport, RunReport, VersionedFsReport};
 pub use runner::Runner;
 pub use trace::{Finding, TraceEvent};

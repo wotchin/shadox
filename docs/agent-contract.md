@@ -110,6 +110,14 @@ shadox fs materialize <checkpoint> ./historical-view --workspace .
 
 ## Agent FS Observability And Control
 
+To capture an operation journal for a run directly (no separate `fs mount`), pass `--fuse` so the command runs against a FUSE view of the workspace:
+
+```bash
+shadox run --versioned-workspace . --rollback-on-failure --fuse -- cargo test
+```
+
+The child must use paths relative to the workspace (its working directory is the mountpoint) so its operations are journaled; the resulting operation journal is replayable with `fs op-replay`/`fs op-restore`. Requires `--features fuse` and `--versioned-workspace`.
+
 When the optional FUSE adapter is used, agents can inspect and shape workspace I/O through a sidecar control plane outside the mounted filesystem:
 
 ```bash

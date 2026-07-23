@@ -48,6 +48,27 @@ pub fn mount_recording_fuse(spec: FuseMountSpec) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Mount the recording FUSE filesystem in a background thread and return a
+/// handle whose drop unmounts it. Used by `shadox run --fuse` to wrap a child
+/// process so its filesystem operations are captured in the operation journal
+/// while the snapshot-diff transaction still produces the file-level summary.
+pub fn spawn_recording_fuse(spec: FuseMountSpec) -> anyhow::Result<fuser::BackgroundSession> {
+    let fs = RecordingFuse::new(&spec)?;
+    let mut options = Config::default();
+    options.mount_options = vec![
+        MountOption::FSName("shadox".to_string()),
+        MountOption::Subtype("shadox".to_string()),
+        MountOption::RW,
+        MountOption::DefaultPermissions,
+    ];
+    fuser::spawn_mount2(fs, &spec.mountpoint, &options).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to mount FUSE at {}: {err}",
+            spec.mountpoint.display()
+        )
+    })
+}
+
 struct RecordingFuse {
     backing: PathBuf,
     recorder: Arc<Mutex<Option<WorkspaceOperationRecorder>>>,

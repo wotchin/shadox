@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -658,14 +658,37 @@ pub struct WorkspaceStore {
     operation_seq_cache: Mutex<HashMap<String, (usize, String)>>,
 }
 
+/// Process-wide registry of held workspace locks, keyed by canonical store path.
+/// The flock on the lock file serializes access *across processes*; this registry
+/// makes the lock *shared within a single process* so cooperative users — for
+/// example a run's snapshot-diff transaction and its FUSE operation recorder —
+/// can both open the same workspace. The flock is acquired by the first opener in
+/// the process and released when the last holder drops.
+fn workspace_lock_registry() -> &'static Mutex<HashMap<PathBuf, Arc<File>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<File>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 struct WorkspaceLock {
-    file: File,
+    key: PathBuf,
+    file: Arc<File>,
 }
 
 impl WorkspaceLock {
     fn acquire(store: &Path) -> anyhow::Result<Self> {
         let path = store.join(LOCK_FILE);
+        let key = fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
         ensure_lock_file_installable(&path)?;
+        let mut registry = workspace_lock_registry()
+            .lock()
+            .expect("workspace lock registry poisoned");
+        if let Some(file) = registry.get(&key) {
+            // Same process already holds this workspace; share the flock.
+            return Ok(Self {
+                key,
+                file: Arc::clone(file),
+            });
+        }
         let file = open_lock_file(&path)
             .with_context(|| format!("failed to open workspace lock {}", path.display()))?;
         file.try_lock_exclusive().with_context(|| {
@@ -674,7 +697,9 @@ impl WorkspaceLock {
                 path.display()
             )
         })?;
-        Ok(Self { file })
+        let file = Arc::new(file);
+        registry.insert(key.clone(), Arc::clone(&file));
+        Ok(Self { key, file })
     }
 }
 
@@ -719,7 +744,16 @@ fn ensure_lock_file_installable(path: &Path) -> anyhow::Result<()> {
 
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let mut registry = workspace_lock_registry()
+            .lock()
+            .expect("workspace lock registry poisoned");
+        // self.file holds one strong reference and the registry holds another.
+        // When we are the last user (only those two remain), drop the registry
+        // entry so its Arc — and with it the file descriptor and flock — is
+        // released. self.file then drops for the final reference.
+        if Arc::strong_count(&self.file) <= 2 {
+            registry.remove(&self.key);
+        }
     }
 }
 
@@ -2291,8 +2325,7 @@ impl WorkspaceStore {
     }
 
     fn read_rollback_marker(&self) -> anyhow::Result<Option<String>> {
-        let Some(text) = read_optional_regular_file_to_string(&self.rollback_marker_path())?
-        else {
+        let Some(text) = read_optional_regular_file_to_string(&self.rollback_marker_path())? else {
             return Ok(None);
         };
         let value = text.trim().to_string();
@@ -4824,29 +4857,35 @@ mod tests {
 
         let gc = store.gc().unwrap();
         assert_eq!(gc.removed_objects, 0);
-        assert!(store.object_path(&object).exists(), "GC deleted an object still referenced by an operation journal");
+        assert!(
+            store.object_path(&object).exists(),
+            "GC deleted an object still referenced by an operation journal"
+        );
     }
 
     #[test]
-    fn mutable_workspace_store_uses_exclusive_lock() {
+    fn mutable_workspace_store_shares_lock_within_process() {
+        // The workspace flock serializes across processes but is *shared within
+        // one process*, so a run's transaction can coexist with its FUSE
+        // recorder. Cross-process exclusion is still enforced by the flock (the
+        // first opener in each process calls try_lock_exclusive).
         let dir = tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
 
         let first = WorkspaceStore::open(&workspace).unwrap();
-        let error = match WorkspaceStore::open(&workspace) {
-            Ok(_) => panic!("second mutable store unexpectedly acquired workspace lock"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("workspace is already locked"),
-            "{error:?}"
-        );
-
+        // A second open in the same process shares the lock rather than failing.
+        let second = WorkspaceStore::open(&workspace).unwrap();
         let readonly = WorkspaceStore::open_read_only(&workspace).unwrap();
         assert!(readonly.status().unwrap().changes.is_empty());
 
+        // While any holder remains, the shared lock is still held.
         drop(first);
+        let third = WorkspaceStore::open(&workspace).unwrap();
+
+        // After every holder drops, a fresh open reacquires cleanly.
+        drop(second);
+        drop(third);
         WorkspaceStore::open(&workspace).unwrap();
     }
 

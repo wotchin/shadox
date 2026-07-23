@@ -105,6 +105,11 @@ struct RunArgs {
     rollback_on_failure: bool,
     #[arg(long)]
     commit_on_success: bool,
+    /// Mount a FUSE view of the workspace and run the command against it so each
+    /// filesystem operation is captured in the operation journal (requires
+    /// --features fuse and --versioned-workspace).
+    #[arg(long)]
+    fuse: bool,
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -403,6 +408,9 @@ fn build_spec(args: RunArgs) -> anyhow::Result<SandboxSpec> {
     }
     if args.commit_on_success {
         spec.versioned_workspace.commit_on_success = true;
+    }
+    if args.fuse {
+        spec.versioned_workspace.fuse_enabled = true;
     }
 
     spec.command_line()?;

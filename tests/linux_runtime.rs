@@ -217,7 +217,11 @@ fn run_anchors_default_trace_and_summary_under_workspace() {
     let report = Runner::run(spec).unwrap();
     let trace = Path::new(&report.trace_path);
     let summary = &report.summary_path;
-    assert!(trace.is_file(), "default trace not written: {}", trace.display());
+    assert!(
+        trace.is_file(),
+        "default trace not written: {}",
+        trace.display()
+    );
     assert!(
         summary.is_file(),
         "default summary not written: {}",
@@ -238,6 +242,70 @@ fn run_anchors_default_trace_and_summary_under_workspace() {
         "expected run evidence under .shadox/runs, got {}",
         report.trace_path
     );
+}
+
+#[cfg(feature = "fuse")]
+#[test]
+fn run_with_fuse_captures_operation_journal() -> anyhow::Result<()> {
+    if std::env::var_os("SHADOX_RUN_FUSE_MOUNT_TESTS").is_none() {
+        eprintln!("skipping opt-in FUSE run test; set SHADOX_RUN_FUSE_MOUNT_TESTS=1");
+        return Ok(());
+    }
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping FUSE run test because /dev/fuse is unavailable");
+        return Ok(());
+    }
+
+    let dir = tempdir()?;
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    std::fs::write(workspace.join("seed.txt"), "seed")?;
+
+    // The child runs with cwd = the FUSE mountpoint, so a *relative* write goes
+    // through FUSE and is journaled. (An absolute path to the backing workspace
+    // would bypass the mount and not be captured.)
+    let mut spec = versioned_workspace_spec(
+        &workspace,
+        dir.path(),
+        "printf 'hello fuse' > made.txt",
+        false,
+        false,
+    );
+    spec.versioned_workspace.fuse_enabled = true;
+
+    let report = Runner::run(spec)?;
+    assert_eq!(report.failure.kind, FailureKind::Success);
+    // The write landed on the backing workspace through the mountpoint.
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("made.txt"))?,
+        "hello fuse"
+    );
+
+    // The FUSE recorder produced an operation journal for this run.
+    let store = WorkspaceStore::open(&workspace)?;
+    let events = store.list_operation_journal(&report.run_id.to_string())?;
+    assert!(
+        events.iter().any(|event| match &event.op {
+            shadox::WorkspaceOperation::CreateFile { path, .. } => path == "made.txt",
+            shadox::WorkspaceOperation::Write { path, .. } => path == "made.txt",
+            _ => false,
+        }),
+        "expected a create/write op for made.txt in the operation journal: {events:?}"
+    );
+    assert!(
+        store.verify()?.ok,
+        "workspace should verify after a fuse run"
+    );
+
+    // The op-journal is replayable to a separate view (mid-run time travel).
+    let view = dir.path().join("view");
+    store.replay_operation_journal(&report.run_id.to_string(), None, None, &view, false)?;
+    assert_eq!(
+        std::fs::read_to_string(view.join("made.txt"))?,
+        "hello fuse"
+    );
+
+    Ok(())
 }
 
 #[test]
@@ -449,6 +517,7 @@ fn versioned_workspace_spec(
             workspace: Some(workspace.to_path_buf()),
             rollback_on_failure,
             commit_on_success,
+            fuse_enabled: false,
         },
         ..SandboxSpec::default()
     }

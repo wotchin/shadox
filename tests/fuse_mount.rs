@@ -194,3 +194,64 @@ fn wait_for_child_success(child: &mut Child, timeout: Duration) -> anyhow::Resul
     let _ = child.kill();
     anyhow::bail!("FUSE mount process did not exit after unmount")
 }
+
+#[test]
+fn workspace_lock_excludes_other_processes() -> anyhow::Result<()> {
+    // The workspace lock is shared within a process but must still exclude other
+    // processes. A `shadox fs mount` child holds the flock for the mount
+    // duration; this process must be blocked from a mutable open until it exits.
+    if std::env::var_os("SHADOX_RUN_FUSE_MOUNT_TESTS").is_none() {
+        eprintln!("skipping opt-in FUSE mount test; set SHADOX_RUN_FUSE_MOUNT_TESTS=1");
+        return Ok(());
+    }
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("skipping FUSE mount test because /dev/fuse is unavailable");
+        return Ok(());
+    }
+
+    let dir = tempdir()?;
+    let backing = dir.path().join("backing");
+    let mountpoint = dir.path().join("mnt");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&backing)?;
+    std::fs::create_dir(&mountpoint)?;
+    std::fs::create_dir(&workspace)?;
+
+    let run_id = Uuid::new_v4();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "fs",
+            "mount",
+            backing.to_str().unwrap(),
+            mountpoint.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--run-id",
+            &run_id.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    wait_for_mount(&mut child, &mountpoint, Duration::from_secs(5))?;
+
+    let blocked = match WorkspaceStore::open(&workspace) {
+        Ok(_) => {
+            panic!("mutable open unexpectedly succeeded while another process holds the lock")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        blocked.to_string().contains("workspace is already locked"),
+        "expected cross-process lock conflict, got: {blocked}"
+    );
+    // Read-only access stays available while another process holds the lock.
+    let _ = WorkspaceStore::open_read_only(&workspace)?;
+
+    unmount(&mountpoint)?;
+    wait_for_child_success(&mut child, Duration::from_secs(5))?;
+
+    // Once the holder exits, a mutable open succeeds again.
+    let _ = WorkspaceStore::open(&workspace)?;
+    Ok(())
+}

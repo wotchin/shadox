@@ -101,6 +101,13 @@ shadox fs journal <run_id> --workspace .
 shadox fs replay <run_id> ./replayed-view --workspace . --until-seq 3
 ```
 
+Capture an operation journal for a run directly with `--fuse` (the command runs against a FUSE view of the workspace; build with `--features fuse`):
+
+```bash
+shadox run --versioned-workspace . --rollback-on-failure --fuse -- cargo test
+shadox fs op-replay <run_id> ./operation-view --workspace . --until-seq 3
+```
+
 Use operation-level agent FS tracing and controls:
 
 ```bash
