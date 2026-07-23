@@ -1291,6 +1291,10 @@ fn read_cgroup_stats(path: &Path, before: Option<&CgroupStats>) -> Option<Cgroup
 
     Some(CgroupStats {
         path: Some(path.to_path_buf()),
+        // v1 discovers the ambient cgroup only; it never creates an isolated
+        // cgroup for the run, so label the scope so consumers do not read these
+        // absolute fields as per-process usage.
+        scope: "ambient".to_string(),
         cpu_usage_usec: cpu.get("usage_usec").copied(),
         cpu_user_usec: cpu.get("user_usec").copied(),
         cpu_system_usec: cpu.get("system_usec").copied(),
@@ -1481,4 +1485,23 @@ fn kernel_release() -> String {
     }
     let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
     release.to_string_lossy().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cgroup_stats_labels_scope_as_ambient() {
+        // v1 never creates an isolated cgroup, so reported cgroup stats must
+        // carry scope="ambient" so consumers don't read absolute fields as
+        // per-process usage.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.current"), "123").unwrap();
+        std::fs::write(dir.path().join("pids.current"), "7").unwrap();
+        let stats = read_cgroup_stats(dir.path(), None).expect("cgroup stats");
+        assert_eq!(stats.scope, "ambient");
+        assert_eq!(stats.memory_current_bytes, Some(123));
+        assert_eq!(stats.pids_current, Some(7));
+    }
 }

@@ -124,6 +124,14 @@ pub struct OutputReport {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CgroupStats {
     pub path: Option<PathBuf>,
+    /// Scope of the cgroup these stats were read from. v1 never creates or
+    /// mutates cgroups, so this is always "ambient": the absolute fields below
+    /// reflect the *ambient* cgroup the process ran in (shared with the rest of
+    /// the host/container), NOT usage isolated to this run. For true per-process
+    /// resource data use `resources.max_rss_kb` / `user_cpu_ms` / `system_cpu_ms`;
+    /// `memory_events_delta` (e.g. `oom_kill`) is the meaningful cgroup signal.
+    #[serde(default)]
+    pub scope: String,
     pub cpu_usage_usec: Option<u64>,
     pub cpu_user_usec: Option<u64>,
     pub cpu_system_usec: Option<u64>,

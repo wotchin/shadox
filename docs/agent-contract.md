@@ -56,6 +56,8 @@ After every wrapped command, read `summary.json`:
 - `fs.committed`: whether `checkpoint_after` became workspace `HEAD`.
 - `fs.rolled_back`: whether shadox restored `checkpoint_before`.
 
+For resource accounting, prefer the per-process fields: `resources.max_rss_kb`, `resources.user_cpu_ms`, `resources.system_cpu_ms`. The `resources.cgroup` block has `scope: "ambient"` — its absolute fields (`memory_current_bytes`, `pids_current`, `cpu_usage_usec`) reflect the *ambient* cgroup shared with the host/container, not usage isolated to this run. The meaningful cgroup signal is `memory_events_delta` (e.g. a non-zero `oom_kill` means something was OOM-killed during the run).
+
 The agent should treat this block as the command transaction record. Do not infer recovery state from stdout text.
 
 ## Recovery Rules
