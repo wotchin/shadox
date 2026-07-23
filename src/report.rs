@@ -222,7 +222,10 @@ mod tests {
     #[test]
     fn classifies_typescript_compile_error() {
         assert_eq!(
-            kind_of("", "src/index.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'."),
+            kind_of(
+                "",
+                "src/index.ts(1,1): error TS2322: Type 'string' is not assignable to type 'number'."
+            ),
             Some(FailureKind::CompileError)
         );
     }
@@ -230,7 +233,10 @@ mod tests {
     #[test]
     fn classifies_python_syntax_error() {
         assert_eq!(
-            kind_of("", "  File \"m.py\", line 1\n    def (\n       ^\nSyntaxError: invalid syntax"),
+            kind_of(
+                "",
+                "  File \"m.py\", line 1\n    def (\n       ^\nSyntaxError: invalid syntax"
+            ),
             Some(FailureKind::CompileError)
         );
     }
@@ -250,27 +256,39 @@ mod tests {
     #[test]
     fn classifies_go_test_failure() {
         assert_eq!(
-            kind_of("", "--- FAIL: TestThing (0.00s)\n    thing_test.go:10: oops\nFAIL\texample/pkg\t0.01s"),
+            kind_of(
+                "",
+                "--- FAIL: TestThing (0.00s)\n    thing_test.go:10: oops\nFAIL\texample/pkg\t0.01s"
+            ),
             Some(FailureKind::TestFailure)
         );
     }
 
     #[test]
     fn classifies_jest_failure() {
-        assert_eq!(kind_of("", "FAIL  src/app.test.js\n  ✕ renders (5 ms)"), Some(FailureKind::TestFailure));
+        assert_eq!(
+            kind_of("", "FAIL  src/app.test.js\n  ✕ renders (5 ms)"),
+            Some(FailureKind::TestFailure)
+        );
     }
 
     #[test]
     fn classifies_rust_panic_outside_tests() {
         assert_eq!(
-            kind_of("", "thread 'main' panicked at src/main.rs:4:5:\nassertion `left == right` failed"),
+            kind_of(
+                "",
+                "thread 'main' panicked at src/main.rs:4:5:\nassertion `left == right` failed"
+            ),
             Some(FailureKind::Panic)
         );
     }
 
     #[test]
     fn classifies_go_panic_outside_tests() {
-        assert_eq!(kind_of("", "panic: runtime error: index out of range [1]"), Some(FailureKind::Panic));
+        assert_eq!(
+            kind_of("", "panic: runtime error: index out of range [1]"),
+            Some(FailureKind::Panic)
+        );
     }
 
     #[test]
