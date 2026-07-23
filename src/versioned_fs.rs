@@ -26,6 +26,7 @@ const RESTORE_DIR: &str = "restores";
 const REF_DIR: &str = "refs";
 const HEAD_REF: &str = "head";
 const LOCK_FILE: &str = "lock";
+const ROLLBACK_MARKER: &str = "rollback-in-progress";
 const IGNORED_DIRS: &[&str] = &[".git", ".shadox", "target", "node_modules"];
 const FS_JOURNAL_SCHEMA_VERSION: u32 = 1;
 const FS_OPERATION_JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -148,6 +149,12 @@ pub struct WorkspaceVerifyReport {
     pub missing_objects: Vec<String>,
     #[serde(default)]
     pub corrupt_objects: Vec<String>,
+    /// Non-empty when a previous `rollback` was interrupted mid-mutation. The
+    /// live workspace may be in a half-restored state; re-running `rollback`
+    /// (idempotent) or `repair` completes recovery. Per-file content restores
+    /// are atomic, so no individual file is ever torn.
+    #[serde(default)]
+    pub interrupted_rollback: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -839,6 +846,10 @@ impl WorkspaceStore {
         let checkpoint = self.load_checkpoint(checkpoint_id)?;
         self.validate_checkpoint_objects(&checkpoint)?;
         self.ensure_head_ref_installable()?;
+        // Mark the intent before any live-workspace mutation so a crash leaves a
+        // detectable signal. Rollback is idempotent, so re-running it (or
+        // repair) completes the recovery and clears the marker.
+        self.write_rollback_marker(checkpoint_id)?;
         let current_paths = self.snapshot_existing_paths()?;
         let target_paths = checkpoint.entries.keys().cloned().collect::<BTreeSet<_>>();
         let mut removed_paths = 0;
@@ -886,6 +897,11 @@ impl WorkspaceStore {
         }
 
         self.write_head_ref(checkpoint_id)?;
+        // Best-effort: HEAD is already authoritative, so a failure to clear the
+        // marker must not turn a completed rollback into an error. A leftover
+        // marker just makes verify report an interrupt that re-running rollback
+        // or repair will clear.
+        let _ = self.clear_rollback_marker();
 
         Ok(WorkspaceRollbackReport {
             checkpoint_id: checkpoint_id.to_string(),
@@ -1383,12 +1399,20 @@ impl WorkspaceStore {
 
         let object_count = self.valid_object_count()?;
 
+        let mut interrupted_rollback = Vec::new();
+        if let Some(target) = self.read_rollback_marker()? {
+            interrupted_rollback.push(format!(
+                "rollback to checkpoint {target} was interrupted; re-run `shadox fs rollback {target}` (idempotent) or `shadox fs repair` to recover"
+            ));
+        }
+
         Ok(WorkspaceVerifyReport {
             ok: invalid_checkpoints.is_empty()
                 && invalid_refs.is_empty()
                 && invalid_journals.is_empty()
                 && missing_objects.is_empty()
-                && corrupt_objects.is_empty(),
+                && corrupt_objects.is_empty()
+                && interrupted_rollback.is_empty(),
             checkpoint_count: checkpoints.len(),
             object_count,
             invalid_checkpoints,
@@ -1396,6 +1420,7 @@ impl WorkspaceStore {
             invalid_journals,
             missing_objects,
             corrupt_objects,
+            interrupted_rollback,
         })
     }
 
@@ -2241,6 +2266,40 @@ impl WorkspaceStore {
 
     fn head_path(&self) -> PathBuf {
         self.store.join(REF_DIR).join(HEAD_REF)
+    }
+
+    fn rollback_marker_path(&self) -> PathBuf {
+        self.store.join(REF_DIR).join(ROLLBACK_MARKER)
+    }
+
+    /// Record the target checkpoint before mutating the live workspace so an
+    /// interrupted rollback is detectable. Rollback is idempotent, so finding
+    /// a stale marker just means a prior attempt did not finish.
+    fn write_rollback_marker(&self, checkpoint_id: &str) -> anyhow::Result<()> {
+        atomic_write(
+            &self.rollback_marker_path(),
+            format!("{checkpoint_id}\n").as_bytes(),
+        )
+    }
+
+    fn clear_rollback_marker(&self) -> anyhow::Result<()> {
+        match fs::remove_file(self.rollback_marker_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn read_rollback_marker(&self) -> anyhow::Result<Option<String>> {
+        let Some(text) = read_optional_regular_file_to_string(&self.rollback_marker_path())?
+        else {
+            return Ok(None);
+        };
+        let value = text.trim().to_string();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(value))
     }
 
     fn valid_object_count(&self) -> anyhow::Result<usize> {
@@ -4947,6 +5006,80 @@ mod tests {
             fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
             "one"
         );
+    }
+
+    #[test]
+    fn rollback_clears_interrupt_marker_on_success() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+
+        store.rollback(&checkpoint.checkpoint_id).unwrap();
+
+        assert!(
+            store.read_rollback_marker().unwrap().is_none(),
+            "a completed rollback must clear its interrupt marker"
+        );
+        let verify = store.verify().unwrap();
+        assert!(verify.ok, "verify should be ok after a completed rollback");
+        assert!(verify.interrupted_rollback.is_empty());
+    }
+
+    #[test]
+    fn verify_flags_interrupted_rollback_marker() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        // Simulate a crash that left the marker behind mid-rollback.
+        store
+            .write_rollback_marker(&checkpoint.checkpoint_id)
+            .unwrap();
+
+        let verify = store.verify().unwrap();
+        assert!(
+            !verify.ok,
+            "an interrupted rollback marker must fail verify"
+        );
+        assert_eq!(verify.interrupted_rollback.len(), 1);
+        assert!(
+            verify.interrupted_rollback[0].contains(&checkpoint.checkpoint_id),
+            "the advisory should name the target checkpoint: {:?}",
+            verify.interrupted_rollback
+        );
+    }
+
+    #[test]
+    fn rollback_recovers_from_interrupt_marker() {
+        // A crashed rollback leaves a marker; re-running rollback is idempotent
+        // and must complete the recovery, clearing the marker and restoring ok.
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("a.txt"), "one").unwrap();
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let checkpoint = store.create_checkpoint(None, None, true).unwrap();
+        fs::write(workspace.join("a.txt"), "two").unwrap();
+        store
+            .write_rollback_marker(&checkpoint.checkpoint_id)
+            .unwrap();
+
+        store.rollback(&checkpoint.checkpoint_id).unwrap();
+        assert!(
+            store.read_rollback_marker().unwrap().is_none(),
+            "re-running rollback must clear a stale interrupt marker"
+        );
+        assert!(store.verify().unwrap().ok);
+        assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "one");
     }
 
     #[cfg(unix)]

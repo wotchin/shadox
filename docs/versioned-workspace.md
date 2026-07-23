@@ -89,6 +89,8 @@ Run journals stay readable after commit. When a checkpoint is committed with a `
 
 `verify` checks checkpoint metadata, refs, journal integrity, and object hashes. `repair` handles recoverable metadata and journal problems, then runs garbage collection. `gc` removes unreferenced objects and stale shadox temporary files. `prune` keeps a retention window of checkpoints, rewrites retained parent links, and reclaims objects through GC.
 
+Rollback restores file content with per-file atomic writes (temp + fsync + rename), so no individual file is ever left torn. Because the workspace metadata store lives inside the workspace root, a full directory swap is not possible; rollback instead records an interrupt marker before mutating the live tree and clears it once the head ref advances. If a rollback is interrupted, `verify` reports it via a non-empty `interrupted_rollback` field — re-running `rollback` is idempotent and completes the recovery.
+
 ## Operation Journals
 
 The optional operation layer records lower-level filesystem events:
