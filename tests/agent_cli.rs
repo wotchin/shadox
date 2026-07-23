@@ -119,6 +119,64 @@ fn run_help_does_not_advertise_provider_specific_isolation_flag() {
 }
 
 #[test]
+fn run_rolls_back_failed_mutating_command_via_cli() {
+    // End-to-end CLI path: a failing command that mutates the workspace must be
+    // rolled back, and the summary must report it. This covers the binary
+    // `shadox run` wiring that the library/MCP tests do not exercise.
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("file.txt"), "before").unwrap();
+
+    let summary = dir.path().join("summary.json");
+    let trace = dir.path().join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
+        .args([
+            "run",
+            "--profile",
+            "permissive-observe",
+            "--no-landlock",
+            "--seccomp-profile",
+            "off",
+            "--versioned-workspace",
+            workspace.to_str().unwrap(),
+            "--rollback-on-failure",
+            "--summary",
+            summary.to_str().unwrap(),
+            "--trace",
+            trace.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf after > \"$0/file.txt\"; printf x > \"$0/generated.txt\"; exit 7",
+            workspace.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "shadox run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report: Value = serde_json::from_str(&std::fs::read_to_string(&summary).unwrap()).unwrap();
+    assert_eq!(report["exit_code"], 7);
+    assert_eq!(report["failure"]["kind"], "exit_non_zero");
+    assert_eq!(report["fs"]["rolled_back"], true);
+    assert_eq!(report["fs"]["changed_files"], 2);
+
+    // The live workspace was restored: file.txt back to "before", generated.txt gone.
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("file.txt")).unwrap(),
+        "before"
+    );
+    assert!(!workspace.join("generated.txt").exists());
+    assert!(summary.is_file());
+    assert!(trace.is_file());
+}
+
+#[test]
 fn top_level_help_advertises_mcp_entrypoint() {
     let output = Command::new(env!("CARGO_BIN_EXE_shadox"))
         .arg("--help")
