@@ -44,6 +44,27 @@ pub fn diagnostic_hints(
             "Inspect failure.evidence and stderr_tail to distinguish runtime guardrails from application behavior.",
             &["signal", "diagnostics"],
         )),
+        FailureKind::CompileError => hints.push(hint(
+            "build_or_compile_error",
+            "info",
+            "Output matched a compiler or build error signature (rustc error[E...], tsc error TS..., Python SyntaxError).",
+            "Read the first typed error line from stderr_tail, fix the source, and rerun. This is inferred from output, so confirm against stderr before acting.",
+            &["build", "compile", "output"],
+        )),
+        FailureKind::TestFailure => hints.push(hint(
+            "test_failure",
+            "info",
+            "Output matched a test-runner failure summary (cargo 'test result: FAILED', pytest 'FAILED ...', go '--- FAIL:', jest 'FAIL ').",
+            "Read the test summary lines for the failing tests and rerun them specifically. This is inferred from output, so confirm against the runner summary.",
+            &["test", "output"],
+        )),
+        FailureKind::Panic => hints.push(hint(
+            "process_panic",
+            "info",
+            "Output matched a runtime panic signature (Rust 'panicked at', Go 'panic:').",
+            "Read the panic line for the file:line and message. If it came from a test run it is usually classified as a test failure; a standalone panic points at the code path that aborted.",
+            &["panic", "output"],
+        )),
         FailureKind::ExitNonZero => hints.push(hint(
             "non_zero_exit",
             "info",

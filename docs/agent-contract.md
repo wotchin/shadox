@@ -47,7 +47,7 @@ For trusted commands whose result should become the workspace baseline when they
 
 After every wrapped command, read `summary.json`:
 
-- `failure.kind`: command outcome such as `success`, `exit_non_zero`, `timeout`, `seccomp_denied`, or `landlock_denied`.
+- `failure.kind`: command outcome such as `success`, `exit_non_zero`, `timeout`, `seccomp_denied`, `landlock_denied`, `oom_like`, `signal`, `compile_error`, `test_failure`, or `panic`. The output-derived kinds (`compile_error`, `test_failure`, `panic`) are heuristic and carry `confidence: "medium"`; confirm against `output.stderr_tail` before acting.
 - `fs.checkpoint_before`: workspace checkpoint before the command.
 - `fs.checkpoint_after`: workspace checkpoint after the command.
 - `fs.changed_files`: number of changed file paths.

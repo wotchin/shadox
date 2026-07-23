@@ -4,7 +4,7 @@ use crate::metadata::{SCHEMA_VERSION, SHADOX_VERSION};
 use crate::observer::Observer;
 use crate::report::{
     CgroupStats, Confidence, EnvReport, FailureClassification, FailureKind, OutputReport,
-    ResourceUsage, RunReport, VersionedFsReport,
+    ResourceUsage, RunReport, VersionedFsReport, classify_output_failure,
 };
 use crate::trace::{TraceContext, TraceLogger};
 use crate::versioned_fs::WorkspaceTransaction;
@@ -898,6 +898,14 @@ fn classify_failure(
             reason: format!("process terminated by signal {signal}"),
             evidence: vec![format!("signal={signal}")],
         };
+    }
+
+    // No direct kernel evidence. As a last resort, look for high-precision
+    // output signatures (compile errors, test failures, panics) so the agent
+    // gets a semantic kind instead of a bare exit_non_zero. Falls back to
+    // ExitNonZero when nothing matches.
+    if let Some(classified) = classify_output_failure(&output.stdout_tail, &output.stderr_tail) {
+        return classified;
     }
 
     FailureClassification {
