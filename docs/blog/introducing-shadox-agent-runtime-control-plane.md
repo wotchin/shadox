@@ -585,17 +585,18 @@ shadox run --versioned-workspace . --rollback-on-failure -- python scripts/updat
 
 | 测试类别 | 数量 | 覆盖重点 |
 | --- | ---: | --- |
-| library/unit tests | 19 | checkpoint、diff、rollback、journal、operation replay、verify/gc、transaction helper |
-| CLI integration tests | 4 | `agent-guide`、`capabilities`、provider-neutral CLI boundary |
-| config/trace tests | 7 | TOML config、profiles、trace schema、summary schema、unsupported platform |
-| 总计 | 30 | 全部通过 |
+| library/unit tests | 203 | checkpoint、diff、rollback、commit、run/operation journal（append-only、replay、restore）、verify、gc、repair、prune、transaction helper、FUSE adapter（fuse feature） |
+| CLI / MCP integration tests | 43 | `run` / `explain` / `fs *` 全子命令、MCP stdio 端到端（checkpoint、rollback、replay）、`agent-guide`、`capabilities` |
+| config / trace / platform tests | 15 | TOML config、profiles、trace/summary schema、Linux runtime、FUSE mount、unsupported platform |
+| 总计 | 261 | 全部通过（`--features fuse` 下） |
 
-验证命令：
+验证命令（与 CI 一致）：
 
 ```bash
-cargo fmt --check
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check
+cargo test --all-targets --locked
+cargo test --all-targets --features fuse --locked
+cargo clippy --all-targets --all-features --locked -- -D warnings
 ```
 
 ### 8.2 WSL2 rollback smoke

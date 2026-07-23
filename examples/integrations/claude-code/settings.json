@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy this object's `hooks` block into your project's .claude/settings.json (or .claude/settings.local.json) to route workspace-mutating Bash commands through shadox. Requires shadox on PATH and jq installed.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/examples/integrations/claude-code/hooks/preuse.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

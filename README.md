@@ -120,6 +120,7 @@ The CLI is the primary integration surface. Any agent framework that can run a c
 
 | Ecosystem | Recommended use |
 | --- | --- |
+| Claude Code | Drop-in `PreToolUse` hook that routes mutating Bash commands through `shadox run`. See [`examples/integrations/claude-code/`](examples/integrations/claude-code/CLAUDE.md). |
 | LangGraph | Wrap `shadox run` in a tool node and store `summary.json` in graph state. |
 | OpenAI Agents SDK | Use the stdio MCP server or a small function tool backed by the CLI. |
 | AutoGen | Wrap code execution with `shadox run`. |
