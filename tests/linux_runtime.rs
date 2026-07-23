@@ -195,6 +195,52 @@ fn versioned_workspace_rolls_back_failed_run() {
 }
 
 #[test]
+fn run_anchors_default_trace_and_summary_under_workspace() {
+    // When a versioned workspace is configured but no explicit trace/summary
+    // paths are supplied, run evidence must be anchored under that workspace
+    // (alongside .shadox/fs) rather than leaking into the current directory.
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("a.txt"), "one").unwrap();
+
+    let mut spec = versioned_workspace_spec(
+        &workspace,
+        dir.path(),
+        "printf two > \"$1/a.txt\"",
+        false,
+        false,
+    );
+    spec.observe.trace = None;
+    spec.observe.summary = None;
+
+    let report = Runner::run(spec).unwrap();
+    let trace = Path::new(&report.trace_path);
+    let summary = &report.summary_path;
+    assert!(trace.is_file(), "default trace not written: {}", trace.display());
+    assert!(
+        summary.is_file(),
+        "default summary not written: {}",
+        summary.display()
+    );
+    assert!(
+        trace.starts_with(&workspace),
+        "default trace should live under the workspace, got {}",
+        trace.display()
+    );
+    assert!(
+        summary.starts_with(&workspace),
+        "default summary should live under the workspace, got {}",
+        summary.display()
+    );
+    assert!(
+        report.trace_path.contains(".shadox/runs/"),
+        "expected run evidence under .shadox/runs, got {}",
+        report.trace_path
+    );
+}
+
+#[test]
 fn mcp_stdio_runs_command_and_returns_summary() {
     let dir = tempdir().unwrap();
     let trace = dir.path().join("trace.jsonl");

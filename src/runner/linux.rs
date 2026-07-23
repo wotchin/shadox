@@ -27,7 +27,7 @@ pub fn run(spec: SandboxSpec) -> anyhow::Result<RunReport> {
     let effective = spec.effective_policy();
     let (cmd, args) = effective.command_line()?;
     let run_id = Uuid::new_v4();
-    let run_dir = default_run_dir(run_id);
+    let run_dir = default_run_dir(run_id, effective.versioned_workspace.workspace.as_deref());
     let trace_path = effective
         .observe
         .trace
@@ -1337,15 +1337,20 @@ fn timeval_ms(value: libc::timeval) -> u64 {
     (value.tv_sec as u64 * 1000) + (value.tv_usec as u64 / 1000)
 }
 
-fn default_run_dir(run_id: Uuid) -> PathBuf {
+fn default_run_dir(run_id: Uuid, workspace: Option<&Path>) -> PathBuf {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let short = run_id.to_string();
-    PathBuf::from(".shadox")
-        .join("runs")
-        .join(format!("{seconds}-{}", &short[..8]))
+    // Anchor run evidence (trace + summary) under the versioned workspace when
+    // one is configured, so it lives with the checkpoints/journals instead of
+    // leaking into an unrelated current directory. Fall back to the current
+    // directory when no workspace is set.
+    let prefix = workspace
+        .map(|root| root.join(".shadox"))
+        .unwrap_or_else(|| PathBuf::from(".shadox"));
+    prefix.join("runs").join(format!("{seconds}-{}", &short[..8]))
 }
 
 fn read_to_string_trimmed(path: &str) -> anyhow::Result<String> {
